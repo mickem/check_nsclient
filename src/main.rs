@@ -60,13 +60,20 @@ async fn main() -> anyhow::Result<()> {
         tokens::enable_wsl_workaround();
     }
 
+    let output_format = cli.output_format()?;
+
     // Handle Subcommands
     match &cli.command {
         Commands::NSClient(args) => {
             let output_sink = Box::new(PrintRender::new());
 
             let exit_code = route_ns_client(
-                Rendering::new(cli.output, cli.output_style, cli.output_long, output_sink),
+                Rendering::new(
+                    output_format.clone(),
+                    cli.output_style,
+                    cli.output_long,
+                    output_sink,
+                ),
                 args,
             )
             .await?;
@@ -78,7 +85,12 @@ async fn main() -> anyhow::Result<()> {
             let output_sink = Box::new(PrintRender::new());
 
             let result = route_nrpe(
-                Rendering::new(cli.output, cli.output_style, cli.output_long, output_sink),
+                Rendering::new(
+                    output_format.clone(),
+                    cli.output_style,
+                    cli.output_long,
+                    output_sink,
+                ),
                 args,
             )
             .await;
@@ -99,7 +111,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Profile { command } => {
             let output_sink = Box::new(PrintRender::new());
             route_profile(
-                Rendering::new(cli.output, cli.output_style, cli.output_long, output_sink),
+                Rendering::new(
+                    output_format.clone(),
+                    cli.output_style,
+                    cli.output_long,
+                    output_sink,
+                ),
                 command,
             )
             .await?
@@ -107,7 +124,12 @@ async fn main() -> anyhow::Result<()> {
         Commands::Fleet(args) => {
             let output_sink = Box::new(PrintRender::new());
             route_fleet(
-                Rendering::new(cli.output, cli.output_style, cli.output_long, output_sink),
+                Rendering::new(
+                    output_format.clone(),
+                    cli.output_style,
+                    cli.output_long,
+                    output_sink,
+                ),
                 args,
             )
             .await?

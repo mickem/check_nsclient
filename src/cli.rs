@@ -53,9 +53,21 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = OutputStyle::Rounded)]
     pub output_style: OutputStyle,
 
-    /// Set the output format (text, json, yaml or csv)
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-    pub output: OutputFormat,
+    /// Set the output format: text (the default), json, yaml or csv
+    #[arg(long, value_enum, global = true)]
+    pub output: Option<OutputFormat>,
+
+    /// Output JSON (same as --output json)
+    #[arg(long, global = true, conflicts_with_all = ["output", "yaml", "csv"])]
+    pub json: bool,
+
+    /// Output YAML (same as --output yaml)
+    #[arg(long, global = true, conflicts_with_all = ["output", "json", "csv"])]
+    pub yaml: bool,
+
+    /// Output CSV (same as --output csv)
+    #[arg(long, global = true, conflicts_with_all = ["output", "json", "yaml"])]
+    pub csv: bool,
 
     /// Use WSL workarounds for keyring (token storage)
     #[arg(long)]
@@ -63,6 +75,30 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub(crate) command: Commands,
+}
+
+impl Cli {
+    /// The output format asked for, with `--json`, `--yaml` and `--csv` read as
+    /// the `--output` they stand for; text when none is given.
+    ///
+    /// clap refuses two of them on the same level, but these are global, and
+    /// one before `nsclient` and another after it reach here both set.
+    pub fn output_format(&self) -> anyhow::Result<OutputFormat> {
+        let given: Vec<OutputFormat> = [
+            self.output.clone(),
+            self.json.then_some(OutputFormat::Json),
+            self.yaml.then_some(OutputFormat::Yaml),
+            self.csv.then_some(OutputFormat::Csv),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match given.as_slice() {
+            [] => Ok(OutputFormat::Text),
+            [format] => Ok(format.clone()),
+            _ => anyhow::bail!("Only one of --output, --json, --yaml and --csv can be given"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -942,7 +978,7 @@ mod tests {
             "5",
             "ping",
         ]);
-        assert!(matches!(cli.output, OutputFormat::Json));
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
         assert!(cli.output_long);
         assert_eq!(cli.debug, 2);
         assert!(cli.wsl);
@@ -955,6 +991,36 @@ mod tests {
             }
             _ => panic!("not an nsclient command"),
         }
+    }
+
+    #[test]
+    fn format_shorthands_set_the_output_format() {
+        let cli = parse(&["profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Text));
+        let cli = parse(&["--json", "nsclient", "-p", "local", "checks", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
+        let cli = parse(&["--yaml", "profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Yaml));
+        let cli = parse(&["--output", "yaml", "profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Yaml));
+        // Also accepted after a sub command, ahead of a check's own arguments.
+        let cli = parse(&["nsclient", "-p", "local", "--csv", "checks", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Csv));
+        let cli = parse(&["nsclient", "checks", "list", "--json"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
+
+        for conflicting in [
+            &["--json", "--yaml", "profile", "list"][..],
+            &["--json", "--output", "csv", "profile", "list"][..],
+        ] {
+            let args = std::iter::once("check_nsclient").chain(conflicting.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{conflicting:?}");
+        }
+        // On different levels clap lets both through; the format is refused then.
+        let cli = parse(&["--csv", "nsclient", "--yaml", "ping"]);
+        assert!(cli.output_format().is_err());
+        let cli = parse(&["--output", "csv", "nsclient", "--json", "ping"]);
+        assert!(cli.output_format().is_err());
     }
 
     #[test]
@@ -1074,7 +1140,7 @@ mod tests {
             ];
             args.extend(path);
             let cli = parse(&args);
-            assert!(matches!(cli.output, OutputFormat::Json));
+            assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
             let Commands::NSClient(options) = cli.command else {
                 panic!("not an nsclient command");
             };
