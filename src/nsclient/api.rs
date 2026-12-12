@@ -157,7 +157,12 @@ impl ApiClient {
             profile.ca,
             &self.options,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "The API key stored in profile '{id}' was rejected and logging in again failed: {e:#}"
+            )
+        })?;
         config::update_token(id, &token)?;
         match self.auth.write() {
             Ok(mut auth) => *auth = Auth::Token(token),
@@ -253,14 +258,15 @@ impl ApiClient {
         let status = response.status();
         debug::log(1, "Credentials rejected, trying to refresh the token");
         if !self.refresh_token().await? {
-            anyhow::bail!("Authentication failed for {path}: {status}");
+            anyhow::bail!("Authentication failed for {}: {status}", self.url_for(path));
         }
         debug::log(1, format!("{method} {} (retry)", self.url_for(path)));
         let response = configure(self.authed_request(method, path)?).send().await?;
         debug::log(1, format!("{} from {path}", response.status()));
         if Self::is_auth_failure(response.status()) {
             anyhow::bail!(
-                "Authentication failed for {path} even after refreshing the token: {}",
+                "Authentication failed for {} even after refreshing the token: {}",
+                self.url_for(path),
                 response.status()
             );
         }
@@ -1057,6 +1063,50 @@ mod tests {
         // The refreshed token must be used for subsequent calls without another refresh.
         assert_eq!(api.ping().await.unwrap().version, "2.0");
         assert_eq!(config::get_api_key("refresh-profile").unwrap(), "fresh");
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config)]
+    async fn failed_relogin_names_the_profile_the_user_and_the_url() {
+        let tmp = mock_test_config();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/info"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/login"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        add_nsclient_profile(
+            "web01",
+            &server.uri(),
+            false,
+            "admin",
+            "wrong",
+            "stale",
+            None,
+        )
+        .unwrap();
+
+        let api = token_client(&server.uri(), "stale", Some("web01"));
+        let err = format!("{:#}", api.ping().await.unwrap_err());
+        assert_eq!(
+            err,
+            format!(
+                concat!(
+                    "The API key stored in profile 'web01' was rejected and logging in again ",
+                    "failed: Failed to login as admin: Authentication failed for {}/api/v2/login: ",
+                    "403 Forbidden"
+                ),
+                server.uri()
+            )
+        );
         drop(tmp);
     }
 
