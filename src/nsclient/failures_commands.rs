@@ -14,7 +14,7 @@ const METRICS_SECTION: &str = "metrics";
 const METRIC_LONG_COLUMNS: &[&str] = &["labels", "help"];
 
 /// The listing answered `404`: the route does not exist on this agent.
-const NO_FAILURES_API: &str = concat!(
+pub(crate) const NO_FAILURES_API: &str = concat!(
     "this agent has no failed-check log ",
     "(GET /api/v2/failures answered 404; it needs a newer NSClient++)"
 );
@@ -113,7 +113,7 @@ fn render_list(output: &Rendering, log: &FailuresLog, long: &bool) -> anyhow::Re
     )
 }
 
-fn render_context(
+pub(crate) fn render_context(
     output: &Rendering,
     context: &FailureContext,
     section: Option<&str>,

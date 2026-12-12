@@ -90,6 +90,9 @@ other section name they return that section.
 check_nsclient --output csv nsclient -p prod failures context 12 --section processes.top_cpu > top_cpu.csv
 ```
 
+To run a check and get its context in one go, use
+[`checks execute-with-context`](failure-context.md).
+
 ## Configuration
 
 `status` shows how the log is set up on the agent: whether it is enabled, how

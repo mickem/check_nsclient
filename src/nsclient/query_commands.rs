@@ -1,7 +1,12 @@
 use crate::cli::ChecksCommand;
 use crate::nsclient::api::ApiClientApi;
-use crate::nsclient::messages::{ExecuteNagiosResult, ExecuteResult, QueryHelp, QueryResult};
+use crate::nsclient::failures_commands::{NO_FAILURES_API, render_context};
+use crate::nsclient::messages::{
+    ExecuteNagiosResult, ExecuteResult, FailedCheck, FailureContext, FailuresFilter, FailuresLog,
+    QueryHelp, QueryResult,
+};
 use crate::rendering::Rendering;
+use serde::Serialize;
 
 /// Route a `checks` sub command.
 ///
@@ -69,6 +74,211 @@ pub async fn route_query_commands(
                 Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
             }
         }
+        ChecksCommand::ExecuteWithContext {
+            context_file,
+            id,
+            args,
+        } => execute_with_context(&output, api.as_ref(), id, args, context_file.as_deref()).await,
+    }
+}
+
+/// A check result together with what the agent recorded when it failed.
+///
+/// This is both what `execute-with-context` prints with `--json`/`--yaml` and
+/// what it writes to `--context-file`, so the two can be read by the same code.
+#[derive(Debug, Serialize)]
+struct CheckWithContext<'a> {
+    #[serde(flatten)]
+    check: &'a ExecuteNagiosResult,
+    /// The failed-check log entry for this run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<FailedCheck>,
+    /// `GET /api/v2/failures/{index}/context`, as `failures context` returns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<FailureContext>,
+    /// Why the check failed but no context could be fetched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_error: Option<String>,
+}
+
+/// Run a check and, when it does not come back OK, fetch its entry from the
+/// agent's failed-check log and the metrics and diagnostics recorded with it.
+///
+/// The context is best effort: when it cannot be fetched the reason is
+/// reported, but the exit code is always the check's, so a monitoring system
+/// never sees a service change state because of the extra lookups.
+async fn execute_with_context(
+    output: &Rendering,
+    api: &dyn ApiClientApi,
+    id: &str,
+    args: &[(String, String)],
+    context_file: Option<&str>,
+) -> anyhow::Result<i32> {
+    // With the trailing arguments going to the check, an option written after
+    // the check name would be sent to the check instead of read here.
+    if args.iter().any(|(key, _)| key == "context-file") {
+        anyhow::bail!("--context-file must come before the check name ({id})");
+    }
+    // Refused before the check runs rather than after it has already failed.
+    if context_file.is_none() && output.is_flat() && !output.is_text() {
+        anyhow::bail!(
+            "csv cannot hold a check with its failure context; use text, --json or --yaml, or --context-file"
+        );
+    }
+    // The newest index before the check runs: anything after it with this
+    // command is this run (or a concurrent one), never an older failure.
+    let before = api
+        .list_failures(&FailuresFilter {
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await;
+    let check = match api.execute_query_nagios(id, args).await {
+        Ok(check) => check,
+        Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
+    };
+    let code = check.get_exit_code();
+    let mut document = CheckWithContext {
+        check: &check,
+        failure: None,
+        context: None,
+        context_error: None,
+    };
+    if code != 0 {
+        match fetch_failure_context(api, id, code, before).await {
+            Ok((failure, context)) => {
+                document.failure = Some(failure);
+                document.context = Some(context);
+            }
+            Err(reason) => document.context_error = Some(reason),
+        }
+    }
+
+    let Some(path) = context_file else {
+        if output.is_text() {
+            render_check_with_context(output, &document)?;
+        } else {
+            output.render_nested_single(&document)?;
+        }
+        return Ok(code);
+    };
+
+    if output.is_text() {
+        for line in &check.lines {
+            output.print(&line.render_nagios());
+        }
+    } else {
+        output.render_single(&check, ExecuteNagiosResult::to_dict)?;
+    }
+    if let Some(reason) = &document.context_error {
+        eprintln!("No failure context for {id}: {reason}");
+    } else if document.failure.is_some() {
+        let json = serde_json::to_string_pretty(&document)? + "\n";
+        if let Err(e) = std::fs::write(path, json) {
+            eprintln!("Failed to write the failure context to {path}: {e}");
+        }
+    }
+    Ok(code)
+}
+
+/// Render a check and its failure context for a person to read.
+///
+/// The check comes first, exactly as `execute-nagios` prints it, then the log
+/// entry and the context as `failures context` shows it.
+fn render_check_with_context(
+    output: &Rendering,
+    document: &CheckWithContext,
+) -> anyhow::Result<()> {
+    for line in &document.check.lines {
+        output.print(&line.render_nagios());
+    }
+    if let Some(reason) = &document.context_error {
+        output.print(&format!("\nNo failure context: {reason}"));
+    }
+    let (Some(failure), Some(context)) = (&document.failure, &document.context) else {
+        return Ok(());
+    };
+    let mut heading = format!("\nFailure {}", failure.index);
+    if !failure.date.is_empty() {
+        heading.push_str(&format!(" at {}", failure.date));
+    }
+    if !failure.subject.is_empty() {
+        heading.push_str(&format!(", run by {}", failure.subject));
+    }
+    if let Some(arguments) = &failure.arguments
+        && !arguments.is_empty()
+    {
+        heading.push_str(&format!("\nArguments: {}", arguments.join(" ")));
+    }
+    output.print(&heading);
+    output.print("");
+    render_context(output, context, None, &false)
+}
+
+/// Find this run's entry in the failed-check log and fetch its context.
+///
+/// `before` is the log as it was before the check ran. The error is a reason
+/// meant for a person, since it ends up in the output rather than failing the
+/// command.
+async fn fetch_failure_context(
+    api: &dyn ApiClientApi,
+    id: &str,
+    status: i32,
+    before: anyhow::Result<Option<FailuresLog>>,
+) -> Result<(FailedCheck, FailureContext), String> {
+    let read = |log: anyhow::Result<Option<FailuresLog>>| match log {
+        Ok(Some(log)) => Ok(log),
+        Ok(None) => Err(NO_FAILURES_API.to_string()),
+        Err(e) => Err(format!("could not read the failed-check log: {e:#}")),
+    };
+    let before = read(before)?;
+    if !before.enabled {
+        return Err(concat!(
+            "the agent does not record failed checks ",
+            "(enabled = false under [/settings/core/failed checks])"
+        )
+        .to_string());
+    }
+    let after = read(
+        api.list_failures(&FailuresFilter {
+            since: Some(before.last_index),
+            command: Some(id.to_string()),
+            ..Default::default()
+        })
+        .await,
+    )?;
+    // Newest first. A check another check ran on this one's behalf (depth > 0)
+    // is logged too, and a scheduler or NRPE run of the same command may have
+    // failed meanwhile: prefer the top-level entry the WEB server dispatched.
+    let candidates: Vec<&FailedCheck> = after
+        .entries
+        .iter()
+        .filter(|entry| entry.depth == 0 && entry.status == status)
+        .collect();
+    let failure = candidates
+        .iter()
+        .find(|entry| entry.subject.starts_with("WEBServer"))
+        .or(candidates.first())
+        .map(|entry| (*entry).clone())
+        .ok_or_else(|| {
+            format!(
+                concat!(
+                    "the agent did not record this failure (is status {} listed in ",
+                    "statuses under [/settings/core/failed checks]?)"
+                ),
+                status
+            )
+        })?;
+    match api.get_failure_context(failure.index).await {
+        Ok(Some(context)) => Ok((failure, context)),
+        Ok(None) => Err(format!(
+            "failure {} left the log before its context could be read",
+            failure.index
+        )),
+        Err(e) => Err(format!(
+            "could not read the context of failure {}: {e:#}",
+            failure.index
+        )),
     }
 }
 
@@ -121,8 +331,8 @@ mod tests {
     use crate::cli::{OutputFormat, OutputStyle};
     use crate::nsclient::api::mocks::MockApiClientApiImpl;
     use crate::nsclient::messages::{
-        ExecuteLine, ExecuteNagiosLine, ListQueriesResult, PerfData, QueryField, QueryHelp,
-        QueryParameter,
+        ExecuteLine, ExecuteNagiosLine, FailedCheck, FailuresLog, ListQueriesResult, PerfData,
+        QueryField, QueryHelp, QueryParameter,
     };
     use crate::rendering::StringRender;
     use anyhow::anyhow;
@@ -619,5 +829,353 @@ Even the boring ones."
         .await
         .unwrap_err();
         assert_eq!(err.to_string(), "Failed to execute query check_cpu: boom");
+    }
+
+    fn failure(index: u64, depth: u32, subject: &str, status: i32) -> FailedCheck {
+        FailedCheck {
+            index,
+            depth,
+            subject: subject.into(),
+            command: "check_cpu".into(),
+            status,
+            result: "CRITICAL".into(),
+            ..Default::default()
+        }
+    }
+
+    fn log(last_index: u64, entries: Vec<FailedCheck>) -> FailuresLog {
+        FailuresLog {
+            enabled: true,
+            last_index,
+            entries,
+            ..Default::default()
+        }
+    }
+
+    fn context(value: serde_json::Value) -> FailureContext {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// A mock whose check comes back `status`, with a log at index 11 before
+    /// the run and `entries` after it.
+    fn api_with_failure(status: &'static str, entries: Vec<FailedCheck>) -> MockApiClientApiImpl {
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .withf(|filter| filter.limit == Some(1) && filter.since.is_none())
+            .times(1)
+            .returning(|_| Ok(Some(log(11, vec![failure(11, 0, "Scheduler", 2)]))));
+        api.expect_list_failures()
+            .withf(|filter| {
+                filter.since == Some(11) && filter.command.as_deref() == Some("check_cpu")
+            })
+            .returning(move |_| Ok(Some(log(14, entries.clone()))));
+        api.expect_execute_query_nagios()
+            .returning(move |_, _| Ok(nagios_result(status)));
+        api
+    }
+
+    fn execute_with_context_command(context_file: Option<String>) -> ChecksCommand {
+        ChecksCommand::ExecuteWithContext {
+            context_file,
+            id: "check_cpu".into(),
+            args: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_returns_the_check_and_its_context_as_json() {
+        let mut api = api_with_failure(
+            "CRITICAL",
+            vec![
+                failure(14, 0, "NRPEServer", 2),
+                failure(13, 1, "WEBServer:admin", 2),
+                failure(12, 0, "WEBServer:admin", 2),
+            ],
+        );
+        api.expect_get_failure_context()
+            .withf(|index| *index == 12)
+            .returning(|_| {
+                Ok(Some(context(
+                    serde_json::json!({"state": "captured", "index": 12, "metrics": {"m": 1}}),
+                )))
+            });
+        let (output, out) = rendering(OutputFormat::Json);
+
+        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+
+        assert_eq!(code, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+        assert_eq!(parsed["result"], "CRITICAL");
+        assert_eq!(parsed["lines"][0]["message"], "WARNING: CPU load is high.");
+        // The top-level entry the WEB server dispatched, not the NRPE run or
+        // the nested check.
+        assert_eq!(parsed["failure"]["index"], 12);
+        assert_eq!(parsed["failure"]["result"], "CRITICAL");
+        assert_eq!(parsed["context"]["metrics"]["m"], 1);
+        assert!(parsed.get("context_error").is_none());
+    }
+
+    fn sample_context() -> FailureContext {
+        context(serde_json::json!({
+            "state": "captured",
+            "age_at_failure": 5,
+            "index": 12,
+            "metrics": {"system.cpu.total.idle": 3},
+            "metadata": {
+                "system.cpu.total.idle": {"type": "gauge", "unit": "percent"}
+            },
+            "diagnostics": {
+                "state": "captured",
+                "age_at_failure": 5,
+                "sections": {
+                    "processes.top_cpu": {
+                        "source": "CheckSystem",
+                        "truncated": true,
+                        "columns": [
+                            {"name": "name", "type": "string"},
+                            {"name": "cpu", "type": "float", "unit": "percent"}
+                        ],
+                        "rows": [{"name": "indexer.exe", "cpu": 87.5}]
+                    }
+                }
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_prints_the_check_then_the_context_as_text() {
+        let mut entry = failure(12, 0, "WEBServer:admin", 2);
+        entry.date = "2026-Oct-31 06:57:51".into();
+        entry.arguments = Some(vec!["warning=load > 80".into()]);
+        let mut api = api_with_failure("CRITICAL", vec![entry]);
+        api.expect_get_failure_context()
+            .returning(|_| Ok(Some(sample_context())));
+        let (output, out) = rendering(OutputFormat::Text);
+
+        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+
+        assert_eq!(code, 2);
+        let rendered = out.borrow();
+        assert!(
+            rendered.starts_with("WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"),
+            "the check comes first, as execute-nagios prints it:\n{rendered}"
+        );
+        for expected in [
+            "Failure 12 at 2026-Oct-31 06:57:51, run by WEBServer:admin",
+            "Arguments: warning=load > 80",
+            "captured (5s before)",
+            "Metrics at the time of the failure:",
+            "system.cpu.total.idle",
+            "Diagnostics: processes.top_cpu (CheckSystem, truncated)",
+            "indexer.exe",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_text_says_why_there_is_no_context() {
+        let mut api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 2)]);
+        api.expect_get_failure_context().returning(|_| {
+            Ok(Some(context(serde_json::json!({
+                "state": "disabled",
+                "index": 12,
+                "diagnostics": {"state": "disabled"}
+            }))))
+        });
+        let (output, out) = rendering(OutputFormat::Text);
+        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+        let rendered = out.borrow().clone();
+        assert!(
+            rendered.contains("No metrics captured (disabled)"),
+            "{rendered}"
+        );
+
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .returning(|_| Ok(Some(FailuresLog::default())));
+        api.expect_execute_query_nagios()
+            .returning(|_, _| Ok(nagios_result("CRITICAL")));
+        let (output, out) = rendering(OutputFormat::Text);
+        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+        assert!(
+            out.borrow()
+                .contains("\nNo failure context: the agent does not record failed checks"),
+            "{}",
+            out.borrow()
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_refuses_csv_before_running_the_check() {
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_execute_query_nagios().never();
+        let (output, _) = rendering(OutputFormat::Csv);
+        let err = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("csv cannot hold"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_does_not_look_up_an_ok_check() {
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .times(1)
+            .returning(|_| Ok(Some(log(11, vec![]))));
+        api.expect_execute_query_nagios()
+            .returning(|_, _| Ok(nagios_result("OK")));
+        api.expect_get_failure_context().never();
+        let (output, out) = rendering(OutputFormat::Yaml);
+
+        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+
+        assert_eq!(code, 0);
+        let rendered = out.borrow();
+        assert!(rendered.contains("result: OK"), "{rendered}");
+        assert!(!rendered.contains("failure"), "{rendered}");
+        assert!(!rendered.contains("context"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_reports_why_there_is_no_context_and_keeps_the_exit_code() {
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .returning(|_| Err(anyhow!("Invalid response status: 403 Forbidden")));
+        api.expect_execute_query_nagios()
+            .returning(|_, _| Ok(nagios_result("WARNING")));
+        let (output, out) = rendering(OutputFormat::Json);
+
+        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+
+        assert_eq!(code, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+        let reason = parsed["context_error"].as_str().unwrap();
+        assert!(reason.contains("403 Forbidden"), "{reason}");
+        assert!(parsed.get("context").is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_says_when_the_log_is_off_missing_or_has_no_entry() {
+        let reason = |log: Option<FailuresLog>| async move {
+            let mut api = MockApiClientApiImpl::new();
+            api.expect_list_failures()
+                .returning(move |_| Ok(log.clone()));
+            api.expect_execute_query_nagios()
+                .returning(|_, _| Ok(nagios_result("CRITICAL")));
+            let (output, out) = rendering(OutputFormat::Json);
+            route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+                .await
+                .unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+            parsed["context_error"].as_str().unwrap().to_string()
+        };
+        let off = reason(Some(FailuresLog::default())).await;
+        assert!(off.contains("enabled = false"), "{off}");
+        let missing = reason(None).await;
+        assert!(missing.contains("answered 404"), "{missing}");
+
+        // A WARNING entry is not this CRITICAL run.
+        let api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 1)]);
+        let (output, out) = rendering(OutputFormat::Json);
+        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+        assert!(
+            parsed["context_error"]
+                .as_str()
+                .unwrap()
+                .contains("did not record"),
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_writes_the_file_and_prints_nagios_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ctx.json");
+        let mut api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 2)]);
+        api.expect_get_failure_context().returning(|_| {
+            Ok(Some(context(
+                serde_json::json!({"state": "evicted", "index": 12}),
+            )))
+        });
+        let (output, out) = rendering(OutputFormat::Text);
+
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 2);
+        assert_eq!(
+            out.borrow().as_str(),
+            "WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["result"], "CRITICAL");
+        assert_eq!(written["failure"]["index"], 12);
+        assert_eq!(written["context"]["state"], "evicted");
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_leaves_the_file_alone_for_an_ok_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ctx.json");
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .returning(|_| Ok(Some(log(11, vec![]))));
+        api.expect_execute_query_nagios()
+            .returning(|_, _| Ok(nagios_result("OK")));
+        let (output, _) = rendering(OutputFormat::Text);
+
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_refuses_a_context_file_after_the_check_name() {
+        let api = MockApiClientApiImpl::new();
+        let (output, _) = rendering(OutputFormat::Text);
+        let err = route_query_commands(
+            output,
+            Box::new(api),
+            &ChecksCommand::ExecuteWithContext {
+                context_file: None,
+                id: "check_cpu".into(),
+                args: vec![("context-file".into(), "ctx.json".into())],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("before the check name"), "{err}");
     }
 }

@@ -517,6 +517,36 @@ pub enum ChecksCommand {
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
         args: Vec<(String, String)>,
     },
+    /// Execute a query (Nagios compatible exit code) and, if it fails, fetch the
+    /// metrics and diagnostics the agent recorded with the failure
+    ///
+    /// Without --context-file the check is printed as execute-nagios prints it,
+    /// followed by the failure, the metrics and the diagnostics at the time as
+    /// tables; --json or --yaml print the check and its context as one document
+    /// instead. With --context-file the check is printed as execute-nagios
+    /// prints it and that document is written to the file, only when the check
+    /// failed. Either way the exit code is the check's.
+    ///
+    /// Needs `failures.list` on the agent, and `capture metrics` / `capture
+    /// diagnostics` under [/settings/core/failed checks] for the context to hold
+    /// anything. Options go before the check name:
+    ///
+    ///   check_nsclient nsclient -p web01 checks execute-with-context --context-file /tmp/ctx.json check_cpu
+    #[command(
+        trailing_var_arg = true,
+        after_help = connect_help!("execute-with-context --context-file /tmp/ctx.json check_cpu")
+    )]
+    ExecuteWithContext {
+        /// Write the check and its failure context (JSON) to this file when the
+        /// check fails, and print the check in Nagios format
+        #[arg(long, value_name = "FILE")]
+        context_file: Option<String>,
+        /// The check to run: a command such as check_cpu, or an alias
+        id: String,
+        /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
+        #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
+        args: Vec<(String, String)>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -961,6 +991,50 @@ mod tests {
         let (id, args) = query_args(&cli);
         assert_eq!(id, "check_memory");
         assert_eq!(args, &[("critical".to_string(), "used>90%".to_string())]);
+    }
+
+    #[test]
+    fn execute_with_context_takes_options_before_the_check() {
+        let cli = parse(&[
+            "nsclient",
+            "checks",
+            "execute-with-context",
+            "--context-file",
+            "ctx.json",
+            "check_cpu",
+            "--warning=load>80",
+        ]);
+        let Commands::NSClient(opts) = cli.command else {
+            panic!("not an nsclient command");
+        };
+        let NSClientCommands::Checks {
+            command:
+                ChecksCommand::ExecuteWithContext {
+                    context_file,
+                    id,
+                    args,
+                },
+        } = opts.command
+        else {
+            panic!("not execute-with-context");
+        };
+        assert_eq!(context_file.as_deref(), Some("ctx.json"));
+        assert_eq!(id, "check_cpu");
+        assert_eq!(args, vec![("warning".to_string(), "load>80".to_string())]);
+
+        let cli = parse(&["nsclient", "checks", "execute-with-context", "check_cpu"]);
+        assert!(matches!(
+            cli.command,
+            Commands::NSClient(NSClientCommandOptions {
+                command: NSClientCommands::Checks {
+                    command: ChecksCommand::ExecuteWithContext {
+                        context_file: None,
+                        ..
+                    }
+                },
+                ..
+            })
+        ));
     }
 
     #[test]
