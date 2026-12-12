@@ -3,7 +3,7 @@
 //!
 //! The system prompt, the answer schema, the fence and the budgets are the fleet server's
 //! (`crates/server/src/llm/prompt.rs`), so an explanation reads the same whether it came
-//! from `fleet explain` or from `checks execute-with-context --explain`. What differs is
+//! from `fleet explain` or from `checks execute-nagios --llm`. What differs is
 //! where the evidence comes from: here it is read from the agent itself, right after the
 //! check failed, instead of from the reports a fleet server stored.
 //!

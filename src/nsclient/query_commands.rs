@@ -1,13 +1,14 @@
-use crate::cli::ChecksCommand;
+use crate::cli::{ChecksCommand, FailureArgs};
 use crate::llm::prompt::{ExplainInput, FactsDocument};
 use crate::llm::{self, ExplainResult, LlmConfig};
 use crate::nsclient::api::ApiClientApi;
 use crate::nsclient::failures_commands::{NO_FAILURES_API, render_context};
 use crate::nsclient::messages::{
     ExecuteNagiosResult, ExecuteResult, FailedCheck, FailureContext, FailuresFilter, FailuresLog,
-    QueryHelp, QueryResult,
+    QueryHelp, QueryResult, perf_to_simple_string,
 };
 use crate::rendering::Rendering;
+use indexmap::IndexMap;
 use serde::Serialize;
 
 /// Route a `checks` sub command.
@@ -55,64 +56,147 @@ pub async fn route_query_commands(
             // may predate the endpoint. `checks show` answers on both.
             Err(e) => anyhow::bail!("Failed to fetch help for query {id}: {:#}", e),
         },
-        &ChecksCommand::Execute { id, args } => match api.execute_query(id, args).await {
-            Ok(result) => {
-                output.render_single(&result, ExecuteResult::to_dict)?;
-                Ok(0)
-            }
-            Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
-        },
-        &ChecksCommand::ExecuteNagios { id, args } => {
-            match api.execute_query_nagios(id, args).await {
-                Ok(result) => {
-                    if output.is_text() {
-                        for line in &result.lines {
-                            output.print(&line.render_nagios());
-                        }
-                    } else {
-                        output.render_single(&result, ExecuteNagiosResult::to_dict)?;
-                    }
-                    Ok(result.get_exit_code())
-                }
-                Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
-            }
+        ChecksCommand::Execute { failure, id, args } => {
+            let on_failure = OnFailure::resolve(failure, host, id, args)?;
+            execute(&output, api.as_ref(), id, args, &on_failure).await
         }
-        ChecksCommand::ExecuteWithContext {
-            context_file,
-            explain,
-            llm,
-            id,
-            args,
-        } => {
-            refuse_options_after_the_check(id, args)?;
-            // Resolved before the check runs: a missing key is a mistake to fix now, not a
-            // reason found after the check already failed.
-            let model = match explain {
-                true => Some(LlmConfig::resolve(llm.as_deref())?),
-                false => None,
-            };
-            let explain = model.as_ref().map(|model| Explain { model, host });
-            execute_with_context(
-                &output,
-                api.as_ref(),
-                id,
-                args,
-                context_file.as_deref(),
-                explain,
-            )
-            .await
+        ChecksCommand::ExecuteNagios { failure, id, args } => {
+            let on_failure = OnFailure::resolve(failure, host, id, args)?;
+            execute_nagios(&output, api.as_ref(), id, args, &on_failure).await
+        }
+        ChecksCommand::ExecuteWithContext { id, args } => {
+            execute_with_context(&output, api.as_ref(), id, args).await
         }
     }
 }
 
-/// A check result together with what the agent recorded when it failed.
+/// `checks execute`: the check as a table, with the model's summary as its output when
+/// `--llm` explained a failure. Returns 0, whatever the check's status.
+async fn execute(
+    output: &Rendering,
+    api: &dyn ApiClientApi,
+    id: &str,
+    args: &[(String, String)],
+    on_failure: &OnFailure<'_>,
+) -> anyhow::Result<i32> {
+    let document = run_check(api, id, api.execute_query(id, args), on_failure).await?;
+    if on_failure.explain.is_some() && !output.is_flat() {
+        output.render_nested_single(&document.explained())?;
+    } else if let Some(explanation) = &document.explanation {
+        output.render_single(&document.check, |check| {
+            explained_execute_dict(check, explanation)
+        })?;
+    } else {
+        output.render_single(&document.check, ExecuteResult::to_dict)?;
+    }
+    report_explanation_error(output, id, &document);
+    Ok(0)
+}
+
+/// `checks execute-nagios`: the check in Nagios plugin format, with the model's summary
+/// in place of its message when `--llm` explained a failure. Returns the check's exit
+/// code.
+async fn execute_nagios(
+    output: &Rendering,
+    api: &dyn ApiClientApi,
+    id: &str,
+    args: &[(String, String)],
+    on_failure: &OnFailure<'_>,
+) -> anyhow::Result<i32> {
+    let document = run_check(api, id, api.execute_query_nagios(id, args), on_failure).await?;
+    let code = document.check.exit_code();
+    if output.is_text() {
+        match &document.explanation {
+            Some(explanation) => render_explained_check(output, &document.check, explanation),
+            None => render_check(output, &document.check)?,
+        }
+    } else if on_failure.explain.is_some() && !output.is_flat() {
+        output.render_nested_single(&document.explained())?;
+    } else if let Some(explanation) = &document.explanation {
+        output.render_single(&document.check, |check| {
+            explained_nagios_dict(check, explanation)
+        })?;
+    } else {
+        output.render_single(&document.check, ExecuteNagiosResult::to_dict)?;
+    }
+    report_explanation_error(output, id, &document);
+    Ok(code)
+}
+
+/// What `execute` and `execute-nagios` need from the result of the check they ran.
+trait CheckResult: Serialize {
+    /// The Nagios exit code (0-3).
+    fn exit_code(&self) -> i32;
+    /// The check's output as the model is shown it.
+    fn output_for_model(&self) -> String;
+    /// The check's messages, one per line, without performance data.
+    fn messages(&self) -> Vec<&str>;
+}
+
+impl CheckResult for ExecuteNagiosResult {
+    fn exit_code(&self) -> i32 {
+        self.get_exit_code()
+    }
+
+    fn output_for_model(&self) -> String {
+        self.lines
+            .iter()
+            .map(|line| line.render_nagios())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn messages(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect()
+    }
+}
+
+impl CheckResult for ExecuteResult {
+    fn exit_code(&self) -> i32 {
+        match self.result {
+            0..=3 => self.result,
+            _ => 3,
+        }
+    }
+
+    fn output_for_model(&self) -> String {
+        self.lines
+            .iter()
+            .map(|line| {
+                let mut perf: Vec<_> = line.perf.iter().collect();
+                perf.sort_by(|a, b| a.0.cmp(b.0));
+                let perf: Vec<String> = perf
+                    .into_iter()
+                    .map(|(key, perf)| format!("{key}: {}", perf_to_simple_string(perf)))
+                    .collect();
+                match perf.is_empty() {
+                    true => line.message.clone(),
+                    false => format!("{} ({})", line.message, perf.join("; ")),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn messages(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect()
+    }
+}
+
+/// A check result together with what came of its failure.
 ///
-/// This is both what `execute-with-context` prints with `--json`/`--yaml` and
-/// what it writes to `--context-file`, so the two can be read by the same code.
+/// This is what `execute-with-context` prints with `--json`/`--yaml` and what
+/// `--context-file` writes, so the two can be read by the same code.
 #[derive(Debug, Serialize)]
-struct CheckWithContext<'a> {
+struct CheckDocument<T> {
     #[serde(flatten)]
-    check: &'a ExecuteNagiosResult,
+    check: T,
     /// The failed-check log entry for this run.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<FailedCheck>,
@@ -122,25 +206,100 @@ struct CheckWithContext<'a> {
     /// Why the check failed but no context could be fetched.
     #[serde(skip_serializing_if = "Option::is_none")]
     context_error: Option<String>,
-    /// With `--explain`: what the model made of the failure.
+    /// With `--llm`: what the model made of the failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     explanation: Option<ExplainResult>,
-    /// With `--explain`: why there is no explanation.
+    /// With `--llm`: why the check failed but there is no explanation.
     #[serde(skip_serializing_if = "Option::is_none")]
     explanation_error: Option<String>,
 }
 
-/// What `--explain` needs: the model, and how to name the host to it.
-#[derive(Debug, Clone, Copy)]
+/// The check with its explanation but not the context: what `--llm` prints with
+/// `--json`/`--yaml`.
+#[derive(Debug, Serialize)]
+struct Explained<'a, T> {
+    #[serde(flatten)]
+    check: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: &'a Option<ExplainResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation_error: &'a Option<String>,
+}
+
+impl<T: CheckResult> CheckDocument<T> {
+    fn new(check: T) -> Self {
+        Self {
+            check,
+            failure: None,
+            context: None,
+            context_error: None,
+            explanation: None,
+            explanation_error: None,
+        }
+    }
+
+    fn explained(&self) -> Explained<'_, T> {
+        Explained {
+            check: &self.check,
+            explanation: &self.explanation,
+            explanation_error: &self.explanation_error,
+        }
+    }
+}
+
+/// What explaining a failure needs: the model, and how to name the host to it.
+#[derive(Debug)]
 struct Explain<'a> {
-    model: &'a LlmConfig,
+    model: LlmConfig,
     host: &'a str,
+}
+
+/// What to do with a check that does not come back OK (`--context-file`, `--llm`).
+#[derive(Debug, Default)]
+struct OnFailure<'a> {
+    context_file: Option<&'a str>,
+    explain: Option<Explain<'a>>,
+    /// Fetch the context even when nothing above needs it (`execute-with-context`).
+    context: bool,
+}
+
+impl<'a> OnFailure<'a> {
+    fn resolve(
+        failure: &'a FailureArgs,
+        host: &'a str,
+        id: &str,
+        args: &[(String, String)],
+    ) -> anyhow::Result<Self> {
+        refuse_options_after_the_check(id, args, &["context-file", "context", "llm"])?;
+        // Resolved before the check runs: a missing key is a mistake to fix now, not a
+        // reason found after the check already failed.
+        let explain = match failure.llm_profile() {
+            Some(profile) => Some(Explain {
+                model: LlmConfig::resolve(profile)?,
+                host,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            context_file: failure.context_file.as_deref(),
+            explain,
+            context: false,
+        })
+    }
+
+    fn needs_context(&self) -> bool {
+        self.context || self.context_file.is_some() || self.explain.is_some()
+    }
 }
 
 /// With the trailing arguments going to the check, an option written after the check
 /// name would be sent to the check instead of read here.
-fn refuse_options_after_the_check(id: &str, args: &[(String, String)]) -> anyhow::Result<()> {
-    for option in ["context-file", "explain", "llm"] {
+fn refuse_options_after_the_check(
+    id: &str,
+    args: &[(String, String)],
+    options: &[&str],
+) -> anyhow::Result<()> {
+    for option in options {
         if args.iter().any(|(key, _)| key == option) {
             anyhow::bail!("--{option} must come before the check name ({id})");
         }
@@ -148,95 +307,111 @@ fn refuse_options_after_the_check(id: &str, args: &[(String, String)]) -> anyhow
     Ok(())
 }
 
-/// Run a check and, when it does not come back OK, fetch its entry from the
-/// agent's failed-check log and the metrics and diagnostics recorded with it.
+/// Run a check and, when it does not come back OK, do what `on_failure` asks: fetch
+/// its entry from the agent's failed-check log and the metrics and diagnostics recorded
+/// with it, ask the model about it, and write it all to the context file.
 ///
-/// The context is best effort: when it cannot be fetched the reason is
-/// reported, but the exit code is always the check's, so a monitoring system
-/// never sees a service change state because of the extra lookups.
+/// All of that is best effort: when something cannot be done the reason is kept, but the
+/// exit code is always the check's, so a monitoring system never sees a service change
+/// state because of the extra lookups.
+async fn run_check<T: CheckResult>(
+    api: &dyn ApiClientApi,
+    id: &str,
+    execute: impl Future<Output = anyhow::Result<T>>,
+    on_failure: &OnFailure<'_>,
+) -> anyhow::Result<CheckDocument<T>> {
+    // The newest index before the check runs: anything after it with this
+    // command is this run (or a concurrent one), never an older failure.
+    let before = match on_failure.needs_context() {
+        true => Some(
+            api.list_failures(&FailuresFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await,
+        ),
+        false => None,
+    };
+    let check = match execute.await {
+        Ok(check) => check,
+        Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
+    };
+    let mut document = CheckDocument::new(check);
+    let code = document.check.exit_code();
+    let Some(before) = before.filter(|_| code != 0) else {
+        return Ok(document);
+    };
+    match fetch_failure_context(api, id, code, before).await {
+        Ok((failure, context)) => {
+            document.failure = Some(failure);
+            document.context = Some(context);
+        }
+        Err(reason) => document.context_error = Some(reason),
+    }
+    // Explained even without a context: the check's output and the facts still say
+    // something, and the prompt tells the model what is missing.
+    if let Some(explain) = &on_failure.explain {
+        match explain_failure(api, explain, &document).await {
+            Ok(explanation) => document.explanation = Some(explanation),
+            Err(reason) => document.explanation_error = Some(reason),
+        }
+    }
+    if let Some(path) = on_failure.context_file {
+        if let Some(reason) = &document.context_error {
+            eprintln!("No failure context for {id}: {reason}");
+        }
+        if document.failure.is_some() || document.explanation.is_some() {
+            let json = serde_json::to_string_pretty(&document)? + "\n";
+            if let Err(e) = std::fs::write(path, json) {
+                eprintln!("Failed to write the failure context to {path}: {e}");
+            }
+        }
+    }
+    Ok(document)
+}
+
+/// Where json and yaml carry `explanation_error`, the flat formats have no room for it:
+/// the reason goes to standard error, under the check's own output.
+fn report_explanation_error<T>(output: &Rendering, id: &str, document: &CheckDocument<T>) {
+    if output.is_flat()
+        && let Some(reason) = &document.explanation_error
+    {
+        eprintln!("No explanation for {id}: {reason}");
+    }
+}
+
+/// Run a check and, when it fails, print it together with its failure context.
 async fn execute_with_context(
     output: &Rendering,
     api: &dyn ApiClientApi,
     id: &str,
     args: &[(String, String)],
-    context_file: Option<&str>,
-    explain: Option<Explain<'_>>,
 ) -> anyhow::Result<i32> {
-    refuse_options_after_the_check(id, args)?;
     // Refused before the check runs rather than after it has already failed.
-    if context_file.is_none() && output.is_flat() && !output.is_text() {
+    if output.is_flat() && !output.is_text() {
         anyhow::bail!(
-            "csv cannot hold a check with its failure context; use text, --json or --yaml, or --context-file"
+            "csv cannot hold a check with its failure context; use text, --json or --yaml, or execute-nagios --context-file"
         );
     }
-    // The newest index before the check runs: anything after it with this
-    // command is this run (or a concurrent one), never an older failure.
-    let before = api
-        .list_failures(&FailuresFilter {
-            limit: Some(1),
-            ..Default::default()
-        })
-        .await;
-    let check = match api.execute_query_nagios(id, args).await {
-        Ok(check) => check,
-        Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
+    let on_failure = OnFailure {
+        context: true,
+        ..Default::default()
     };
-    let code = check.get_exit_code();
-    let mut document = CheckWithContext {
-        check: &check,
-        failure: None,
-        context: None,
-        context_error: None,
-        explanation: None,
-        explanation_error: None,
-    };
-    if code != 0 {
-        match fetch_failure_context(api, id, code, before).await {
-            Ok((failure, context)) => {
-                document.failure = Some(failure);
-                document.context = Some(context);
-            }
-            Err(reason) => document.context_error = Some(reason),
-        }
-        // Explained even without a context: the check's output and the facts still say
-        // something, and the prompt tells the model what is missing.
-        if let Some(explain) = explain {
-            match explain_failure(api, explain, &document).await {
-                Ok(explanation) => document.explanation = Some(explanation),
-                Err(reason) => document.explanation_error = Some(reason),
-            }
-        }
-    }
-
-    let Some(path) = context_file else {
-        if output.is_text() {
-            render_check_with_context(output, &document)?;
-        } else {
-            output.render_nested_single(&document)?;
-        }
-        return Ok(code);
-    };
-
+    let document = run_check(api, id, api.execute_query_nagios(id, args), &on_failure).await?;
     if output.is_text() {
-        for line in &check.lines {
-            output.print(&line.render_nagios());
-        }
+        render_check_with_context(output, &document)?;
     } else {
-        output.render_single(&check, ExecuteNagiosResult::to_dict)?;
+        output.render_nested_single(&document)?;
     }
-    if let Some(reason) = &document.context_error {
-        eprintln!("No failure context for {id}: {reason}");
+    Ok(document.check.exit_code())
+}
+
+/// The check alone, as `execute-nagios` prints it.
+fn render_check(output: &Rendering, check: &ExecuteNagiosResult) -> anyhow::Result<()> {
+    for line in &check.lines {
+        output.print(&line.render_nagios());
     }
-    if let Some(reason) = &document.explanation_error {
-        eprintln!("No explanation for {id}: {reason}");
-    }
-    if document.failure.is_some() || document.explanation.is_some() {
-        let json = serde_json::to_string_pretty(&document)? + "\n";
-        if let Err(e) = std::fs::write(path, json) {
-            eprintln!("Failed to write the failure context to {path}: {e}");
-        }
-    }
-    Ok(code)
+    Ok(())
 }
 
 /// Render a check and its failure context for a person to read.
@@ -245,22 +420,14 @@ async fn execute_with_context(
 /// entry and the context as `failures context` shows it.
 fn render_check_with_context(
     output: &Rendering,
-    document: &CheckWithContext,
+    document: &CheckDocument<ExecuteNagiosResult>,
 ) -> anyhow::Result<()> {
-    for line in &document.check.lines {
-        output.print(&line.render_nagios());
-    }
+    render_check(output, &document.check)?;
     if let Some(reason) = &document.context_error {
         output.print(&format!("\nNo failure context: {reason}"));
     }
     if let (Some(failure), Some(context)) = (&document.failure, &document.context) {
         render_failure(output, failure, context)?;
-    }
-    if let Some(reason) = &document.explanation_error {
-        output.print(&format!("\nNo explanation: {reason}"));
-    }
-    if let Some(explanation) = &document.explanation {
-        render_explanation(output, explanation);
     }
     Ok(())
 }
@@ -288,44 +455,104 @@ fn render_failure(
     render_context(output, context, None, &false)
 }
 
-/// The model's explanation, after everything else: it is what a person reads first when
-/// the output stops scrolling.
-fn render_explanation(output: &Rendering, result: &ExplainResult) {
+/// The check in Nagios plugin format, followed by the model's explanation.
+///
+/// The first line is the check's own: its status and message, with the performance data
+/// of every line, so a monitoring system shows the real error and keeps graphing. The
+/// check's other lines follow without their performance data: after the first line, a
+/// `|` would turn everything after it into performance data. Then the explanation, as
+/// long output: the summary, the likely causes, what to check, and who wrote it.
+fn render_explained_check(output: &Rendering, check: &ExecuteNagiosResult, result: &ExplainResult) {
     let x = &result.explanation;
-    let mut s = format!(
-        "\nExplanation ({}/{}, confidence {}):\n{}\n",
-        result.provider, result.model, x.confidence, x.summary
-    );
+    let messages = check.messages();
+    let mut s = messages.first().copied().unwrap_or_default().to_string();
+    let perf: Vec<&str> = check
+        .lines
+        .iter()
+        .map(|line| line.perf.trim())
+        .filter(|perf| !perf.is_empty())
+        .collect();
+    if !perf.is_empty() {
+        s.push('|');
+        s.push_str(&perf.join(" "));
+    }
+    for message in messages.iter().skip(1) {
+        s.push('\n');
+        s.push_str(message);
+    }
+    s.push_str(&format!("\n\nExplanation: {}", nagios_text(&x.summary)));
     for (title, items) in [
-        ("Relevant evidence", &x.relevant_evidence),
         ("Likely causes", &x.likely_causes),
         ("Suggested checks", &x.suggested_checks),
     ] {
         if !items.is_empty() {
-            s.push_str(&format!("\n{title}:\n"));
+            s.push_str(&format!("\n\n{title}:"));
             for item in items {
-                s.push_str(&format!("  - {item}\n"));
+                s.push_str(&format!("\n  - {}", nagios_text(item)));
             }
         }
     }
-    s.push_str("\nWritten by a language model; check it against the evidence before acting on it.");
+    s.push_str(&format!(
+        "\n\nExplained by {} (confidence {}); check it against the evidence before acting on it.",
+        explained_by(result),
+        x.confidence
+    ));
     output.print(&s);
+}
+
+fn explained_by(result: &ExplainResult) -> String {
+    format!("{}/{}", result.provider, result.model)
+}
+
+/// Model text made safe for plugin output: one line, and no `|`, which would start
+/// performance data.
+fn nagios_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "/")
+}
+
+/// The explanation's lists and who wrote it, as rows of a flat (table or csv) result.
+fn add_explanation_rows(map: &mut IndexMap<String, String>, result: &ExplainResult) {
+    let x = &result.explanation;
+    map.insert("explanation".into(), x.summary.clone());
+    map.insert("likely causes".into(), x.likely_causes.join("\n"));
+    map.insert("suggested checks".into(), x.suggested_checks.join("\n"));
+    map.insert(
+        "explained by".into(),
+        format!("{} (confidence {})", explained_by(result), x.confidence),
+    );
+}
+
+/// `execute`'s table as usual, followed by the model's explanation.
+fn explained_execute_dict(
+    check: &ExecuteResult,
+    result: &ExplainResult,
+) -> IndexMap<String, String> {
+    let mut map = check.to_dict();
+    add_explanation_rows(&mut map, result);
+    map
+}
+
+/// `execute-nagios --csv` with the model's explanation after the check.
+fn explained_nagios_dict(
+    check: &ExecuteNagiosResult,
+    result: &ExplainResult,
+) -> IndexMap<String, String> {
+    let mut map = check.to_dict();
+    add_explanation_rows(&mut map, result);
+    map
 }
 
 /// Ask the model about this failure: the check's output, the log entry, the context and,
 /// when they can be read, the agent's facts.
-async fn explain_failure(
+async fn explain_failure<T: CheckResult>(
     api: &dyn ApiClientApi,
-    explain: Explain<'_>,
-    document: &CheckWithContext<'_>,
+    explain: &Explain<'_>,
+    document: &CheckDocument<T>,
 ) -> Result<ExplainResult, String> {
-    let error = document
-        .check
-        .lines
-        .iter()
-        .map(|line| line.render_nagios())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let error = document.check.output_for_model();
     // Best effort: an explanation without the inventory is still worth having, and the
     // prompt says the facts are missing.
     let facts: Vec<FactsDocument> = match api.get_facts("").await {
@@ -343,7 +570,7 @@ async fn explain_failure(
         context: document.context.as_ref(),
         facts: &facts,
     };
-    llm::explain(explain.model, &input)
+    llm::explain(&explain.model, &input)
         .await
         .map_err(|e| e.to_string())
 }
@@ -864,6 +1091,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &ChecksCommand::Execute {
+                failure: Default::default(),
                 id: "check_cpu".into(),
                 args: vec![("warning".into(), "80".into())],
             },
@@ -914,6 +1142,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &ChecksCommand::ExecuteNagios {
+                failure: Default::default(),
                 id: "check_cpu".into(),
                 args: vec![],
             },
@@ -940,6 +1169,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &ChecksCommand::ExecuteNagios {
+                failure: Default::default(),
                 id: "check_cpu".into(),
                 args: vec![],
             },
@@ -981,6 +1211,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &ChecksCommand::Execute {
+                failure: Default::default(),
                 id: "check_cpu".into(),
                 args: vec![],
             },
@@ -1034,11 +1265,8 @@ Even the boring ones."
         api
     }
 
-    fn execute_with_context_command(context_file: Option<String>) -> ChecksCommand {
+    fn execute_with_context_command() -> ChecksCommand {
         ChecksCommand::ExecuteWithContext {
-            context_file,
-            explain: false,
-            llm: None,
             id: "check_cpu".into(),
             args: vec![],
         }
@@ -1066,7 +1294,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1124,7 +1352,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1166,7 +1394,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1186,7 +1414,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1207,7 +1435,7 @@ Even the boring ones."
         let err = route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1229,7 +1457,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1254,7 +1482,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1279,7 +1507,7 @@ Even the boring ones."
             route_query_commands(
                 output,
                 Box::new(api),
-                &execute_with_context_command(None),
+                &execute_with_context_command(),
                 "web01",
             )
             .await
@@ -1298,7 +1526,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &execute_with_context_command(None),
+            &execute_with_context_command(),
             "web01",
         )
         .await
@@ -1314,7 +1542,7 @@ Even the boring ones."
     }
 
     #[tokio::test]
-    async fn execute_with_context_writes_the_file_and_prints_nagios_output() {
+    async fn context_file_is_written_and_nagios_output_printed() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ctx.json");
         let mut api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 2)]);
@@ -1325,14 +1553,10 @@ Even the boring ones."
         });
         let (output, out) = rendering(OutputFormat::Text);
 
-        let code = route_query_commands(
-            output,
-            Box::new(api),
-            &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
-            "web01",
-        )
-        .await
-        .unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let code = execute_nagios(&output, &api, "check_cpu", &[], &context_file(&path))
+            .await
+            .unwrap();
 
         assert_eq!(code, 2);
         assert_eq!(
@@ -1347,7 +1571,7 @@ Even the boring ones."
     }
 
     #[tokio::test]
-    async fn execute_with_context_leaves_the_file_alone_for_an_ok_check() {
+    async fn context_file_is_left_alone_for_an_ok_check() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("ctx.json");
         let mut api = MockApiClientApiImpl::new();
@@ -1357,42 +1581,90 @@ Even the boring ones."
             .returning(|_, _| Ok(nagios_result("OK")));
         let (output, _) = rendering(OutputFormat::Text);
 
-        let code = route_query_commands(
-            output,
-            Box::new(api),
-            &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
-            "web01",
-        )
-        .await
-        .unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let code = execute_nagios(&output, &api, "check_cpu", &[], &context_file(&path))
+            .await
+            .unwrap();
 
         assert_eq!(code, 0);
         assert!(!file.exists());
     }
 
+    fn context_file(path: &str) -> OnFailure<'_> {
+        OnFailure {
+            context_file: Some(path),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn execute_with_context_refuses_a_context_file_after_the_check_name() {
-        let api = MockApiClientApiImpl::new();
-        let (output, _) = rendering(OutputFormat::Text);
-        let err = route_query_commands(
-            output,
-            Box::new(api),
-            &ChecksCommand::ExecuteWithContext {
-                context_file: None,
-                explain: false,
-                llm: None,
-                id: "check_cpu".into(),
-                args: vec![("explain".into(), "".into())],
-            },
-            "web01",
-        )
-        .await
-        .unwrap_err();
+    async fn execute_refuses_failure_options_after_the_check_name() {
+        for (command, option) in [
+            ("execute", "context-file"),
+            ("execute-nagios", "context"),
+            ("execute-nagios", "llm"),
+        ] {
+            let args = vec![(option.to_string(), "x".to_string())];
+            let command = match command {
+                "execute" => ChecksCommand::Execute {
+                    failure: Default::default(),
+                    id: "check_cpu".into(),
+                    args,
+                },
+                _ => ChecksCommand::ExecuteNagios {
+                    failure: Default::default(),
+                    id: "check_cpu".into(),
+                    args,
+                },
+            };
+            let (output, _) = rendering(OutputFormat::Text);
+            let err = route_query_commands(
+                output,
+                Box::new(MockApiClientApiImpl::new()),
+                &command,
+                "web01",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("--{option} must come before the check name")),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_writes_its_own_result_to_the_context_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ctx.json");
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .times(1)
+            .returning(|_| Ok(Some(log(14, vec![]))));
+        api.expect_list_failures()
+            .returning(|_| Ok(Some(log(15, vec![failure(15, 0, "WEBServer:admin", 1)]))));
+        api.expect_execute_query()
+            .returning(|_, _| Ok(sample_query_result(1)));
+        api.expect_get_failure_context()
+            .returning(|_| Ok(Some(sample_context())));
+        let (output, out) = rendering(OutputFormat::Text);
+
+        let path = file.to_string_lossy().into_owned();
+        let code = execute(&output, &api, "check_cpu", &[], &context_file(&path))
+            .await
+            .unwrap();
+
+        assert_eq!(code, 0);
         assert!(
-            err.to_string()
-                .contains("--explain must come before the check name"),
-            "{err}"
+            out.borrow().contains("│ output   │ CPU load is high"),
+            "{}",
+            out.borrow()
         );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["result"], 1);
+        assert_eq!(written["failure"]["index"], 15);
     }
 
     async fn model_server(status: u16, body: serde_json::Value) -> wiremock::MockServer {
@@ -1435,41 +1707,46 @@ Even the boring ones."
         }).to_string()}})
     }
 
+    fn explain(model: LlmConfig, host: &str) -> OnFailure<'_> {
+        OnFailure {
+            explain: Some(Explain { model, host }),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn execute_with_context_explains_a_failure_after_the_context() {
+    async fn llm_puts_the_explanation_under_the_checks_own_output() {
         let server = model_server(200, model_answer()).await;
         let model = ollama(&server);
         let (output, out) = rendering(OutputFormat::Text);
-        let code = execute_with_context(
+        let code = execute_nagios(
             &output,
             &explained_api(),
             "check_cpu",
             &[],
-            None,
-            Some(Explain {
-                model: &model,
-                host: "web01 (https://web01:8443)",
-            }),
+            &explain(model, "web01 (https://web01:8443)"),
         )
         .await
         .unwrap();
 
         assert_eq!(code, 2);
-        let rendered = out.borrow().clone();
-        let explanation = rendered
-            .find("Explanation (ollama/llama3.1, confidence medium):\nindexer.exe is using most of the CPU.")
-            .unwrap_or_else(|| panic!("{rendered}"));
-        assert!(explanation > rendered.find("Diagnostics: processes.top_cpu").unwrap());
-        for expected in [
-            "Likely causes:\n  - A search index rebuild",
-            "Suggested checks:\n  - Check whether a reindex is running",
-            "Written by a language model",
-        ] {
-            assert!(
-                rendered.contains(expected),
-                "missing {expected:?} in:\n{rendered}"
-            );
-        }
+        assert_eq!(
+            out.borrow().as_str(),
+            concat!(
+                "WARNING: CPU load is high.|'total 5m'=85%;80;90\n",
+                "second line\n",
+                "\n",
+                "Explanation: indexer.exe is using most of the CPU.\n",
+                "\n",
+                "Likely causes:\n",
+                "  - A search index rebuild\n",
+                "\n",
+                "Suggested checks:\n",
+                "  - Check whether a reindex is running\n",
+                "\n",
+                "Explained by ollama/llama3.1 (confidence medium); check it against the evidence before acting on it.\n",
+            )
+        );
 
         // The model was given the check, the failure and its context.
         let requests = server.received_requests().await.unwrap();
@@ -1490,20 +1767,16 @@ Even the boring ones."
     }
 
     #[tokio::test]
-    async fn execute_with_context_puts_the_explanation_in_the_document_and_the_file() {
+    async fn llm_json_has_the_explanation_but_not_the_context() {
         let server = model_server(200, model_answer()).await;
         let model = ollama(&server);
         let (output, out) = rendering(OutputFormat::Json);
-        execute_with_context(
+        execute_nagios(
             &output,
             &explained_api(),
             "check_cpu",
             &[],
-            None,
-            Some(Explain {
-                model: &model,
-                host: "web01",
-            }),
+            &explain(model.clone(), "web01"),
         )
         .await
         .unwrap();
@@ -1513,36 +1786,123 @@ Even the boring ones."
             "indexer.exe is using most of the CPU."
         );
         assert_eq!(parsed["explanation"]["provider"], "ollama");
-        assert_eq!(parsed["failure"]["index"], 12);
+        assert_eq!(parsed["result"], "CRITICAL");
+        assert!(parsed.get("context").is_none(), "{parsed}");
+        assert!(parsed.get("failure").is_none(), "{parsed}");
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("ctx.json");
-        let (output, out) = rendering(OutputFormat::Text);
-        execute_with_context(
+    fn sample_query_result(result: i32) -> ExecuteResult {
+        ExecuteResult {
+            command: "check_cpu".into(),
+            lines: vec![ExecuteLine {
+                message: "CPU load is high.".into(),
+                perf: HashMap::from([(
+                    "total 5m".to_string(),
+                    PerfData {
+                        value: Some(85.0),
+                        unit: Some("%".into()),
+                        warning: Some(80.0),
+                        critical: Some(90.0),
+                        minimum: None,
+                        maximum: None,
+                    },
+                )]),
+            }],
+            result,
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_with_csv_adds_the_explanation_to_the_row() {
+        let server = model_server(200, model_answer()).await;
+        let (output, out) = rendering(OutputFormat::Csv);
+        execute_nagios(
             &output,
             &explained_api(),
             "check_cpu",
             &[],
-            Some(&file.to_string_lossy()),
-            Some(Explain {
-                model: &model,
-                host: "web01",
-            }),
+            &explain(ollama(&server), "web01"),
         )
         .await
         .unwrap();
-        // stdout stays the Nagios output.
-        assert_eq!(
-            out.borrow().as_str(),
-            "WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"
-        );
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(written["explanation"]["confidence"], "medium");
+        let rendered = out.borrow().clone();
+        for expected in [
+            "explanation",
+            "indexer.exe is using most of the CPU.",
+            "ollama/llama3.1 (confidence medium)",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn a_model_that_fails_is_reported_and_the_exit_code_is_the_checks() {
+    async fn llm_adds_the_explanation_to_execute_and_writes_the_context_file() {
+        let server = model_server(200, model_answer()).await;
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .times(1)
+            .returning(|_| Ok(Some(log(14, vec![]))));
+        api.expect_list_failures()
+            .returning(|_| Ok(Some(log(15, vec![failure(15, 0, "WEBServer:admin", 2)]))));
+        api.expect_execute_query()
+            .returning(|_, _| Ok(sample_query_result(2)));
+        api.expect_get_failure_context()
+            .returning(|_| Ok(Some(sample_context())));
+        api.expect_get_facts()
+            .returning(|_| Err(anyhow!("facts are off")));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ctx.json");
+        let path = file.to_string_lossy().into_owned();
+        let on_failure = OnFailure {
+            context_file: Some(&path),
+            explain: Some(Explain {
+                model: ollama(&server),
+                host: "web01",
+            }),
+            ..Default::default()
+        };
+        let (output, out) = rendering(OutputFormat::Text);
+
+        let code = execute(&output, &api, "check_cpu", &[], &on_failure)
+            .await
+            .unwrap();
+
+        assert_eq!(code, 0);
+        let rendered = out.borrow().clone();
+        for expected in [
+            "│ output           │ CPU load is high.",
+            "│ total 5m         │ 85%",
+            "│ result           │ CRITICAL",
+            "│ explanation      │ indexer.exe is using most of the CPU.",
+            "│ likely causes    │ A search index rebuild",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+        // The model saw the perf data, which `execute` keeps out of the message.
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains("CPU load is high. (total 5m: 85%, warning: 80"),
+            "{prompt}"
+        );
+
+        // The file has the context and the explanation.
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["failure"]["index"], 15);
+        assert_eq!(written["explanation"]["confidence"], "medium");
+        assert_eq!(written["context"]["state"], "captured", "{written}");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_leaves_the_check_as_it_is() {
         let server = model_server(
             404,
             serde_json::json!({"error": "model 'llama3.1' not found"}),
@@ -1550,26 +1910,38 @@ Even the boring ones."
         .await;
         let model = ollama(&server);
         let (output, out) = rendering(OutputFormat::Text);
-        let code = execute_with_context(
+        let code = execute_nagios(
             &output,
             &explained_api(),
             "check_cpu",
             &[],
-            None,
-            Some(Explain {
-                model: &model,
-                host: "web01",
-            }),
+            &explain(model.clone(), "web01"),
         )
         .await
         .unwrap();
         assert_eq!(code, 2);
-        let rendered = out.borrow().clone();
-        assert!(
-            rendered.contains("No explanation: the model provider rejected the request (404)"),
-            "{rendered}"
+        assert_eq!(
+            out.borrow().as_str(),
+            "WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"
         );
-        assert!(rendered.contains("not found"), "{rendered}");
+
+        // The reason is in the document for --json.
+        let (output, out) = rendering(OutputFormat::Json);
+        execute_nagios(
+            &output,
+            &explained_api(),
+            "check_cpu",
+            &[],
+            &explain(model.clone(), "web01"),
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+        let reason = parsed["explanation_error"].as_str().unwrap();
+        assert!(
+            reason.contains("the model provider rejected the request (404)"),
+            "{reason}"
+        );
     }
 
     #[tokio::test]
@@ -1587,21 +1959,75 @@ Even the boring ones."
             base_url: Some("http://127.0.0.1:9".into()),
             api_key: None,
         };
-        let (output, out) = rendering(OutputFormat::Json);
-        let code = execute_with_context(
+        let (output, out) = rendering(OutputFormat::Text);
+        let code = execute_nagios(
             &output,
             &api,
             "check_cpu",
             &[],
-            None,
-            Some(Explain {
-                model: &model,
-                host: "web01",
-            }),
+            &explain(model.clone(), "web01"),
         )
         .await
         .unwrap();
         assert_eq!(code, 0);
-        assert!(!out.borrow().contains("explanation"), "{}", out.borrow());
+        assert_eq!(
+            out.borrow().as_str(),
+            "WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"
+        );
+    }
+
+    #[test]
+    fn every_lines_perf_goes_on_the_first_line_and_the_model_cannot_add_any() {
+        let check = ExecuteNagiosResult {
+            command: "check_drivesize".into(),
+            lines: vec![
+                ExecuteNagiosLine {
+                    message: "CRITICAL: C: is full".into(),
+                    perf: "'C: used'=99%;80;90".into(),
+                },
+                ExecuteNagiosLine {
+                    message: "D: is fine".into(),
+                    perf: "'D: used'=10%;80;90".into(),
+                },
+            ],
+            result: "CRITICAL".into(),
+        };
+        let result = ExplainResult {
+            explanation: llm::prompt::Explanation {
+                summary: "C: filled up | fast".into(),
+                relevant_evidence: vec![],
+                likely_causes: vec![],
+                suggested_checks: vec!["Look at\nC:\\Temp".into()],
+                confidence: "low".into(),
+            },
+            provider: "anthropic".into(),
+            model: "claude-haiku-5-5".into(),
+            input_tokens: None,
+            output_tokens: None,
+        };
+        let (output, out) = rendering(OutputFormat::Text);
+        render_explained_check(&output, &check, &result);
+        assert_eq!(
+            out.borrow().as_str(),
+            concat!(
+                "CRITICAL: C: is full|'C: used'=99%;80;90 'D: used'=10%;80;90\n",
+                "D: is fine\n",
+                "\n",
+                "Explanation: C: filled up / fast\n",
+                "\n",
+                "Suggested checks:\n",
+                "  - Look at C:\\Temp\n",
+                "\n",
+                "Explained by anthropic/claude-haiku-5-5 (confidence low); check it against the evidence before acting on it.\n",
+            )
+        );
+    }
+
+    #[test]
+    fn model_text_is_kept_to_one_line_without_perf_separators() {
+        assert_eq!(
+            nagios_text("disk C: is full |\n  see  the  log"),
+            "disk C: is full / see the log"
+        );
     }
 }

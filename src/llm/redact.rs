@@ -11,8 +11,9 @@
 //! This is a coarse net over the shapes that recur, and it is **not** a guarantee. A secret
 //! that does not look like one gets through, and pretending otherwise would be worse than
 //! not doing it — so the defence that actually carries the weight is consent: explanations
-//! are only asked for with `--explain`, and [`super::ProviderKind::Ollama`] exists so that
-//! "never send this anywhere" is a configuration and not a refusal to use the feature.
+//! are only asked for with `--llm`, and
+//! [`super::ProviderKind::Ollama`] exists so that "never send this anywhere" is a
+//! configuration and not a refusal to use the feature.
 //! This layer is what stops the most common accident on top of that.
 //!
 //! Written by hand rather than with a regex crate: the patterns are `key`-then-`value` with

@@ -1,4 +1,4 @@
-//! `check_nsclient llm`: the language models `checks execute-with-context --explain` can use.
+//! `check_nsclient llm`: the language models `checks execute --llm` and `checks execute-nagios --llm` can use.
 
 use super::ProviderKind;
 use crate::cli::LlmCommands;

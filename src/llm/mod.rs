@@ -1,7 +1,7 @@
 //! Asking a language model to explain a failed check.
 //!
 //! This is the client side of what the fleet server does for `fleet explain`, for when there
-//! is no fleet server: `checks execute-with-context --explain` hands the check's output and
+//! is no fleet server: `checks execute-nagios --llm` hands the check's output and
 //! the context the agent recorded with the failure to a model of your choosing and prints
 //! its explanation. The providers, the prompt, the answer schema and the redaction are the
 //! fleet server's (`crates/server/src/llm`), so an explanation reads the same either way.
