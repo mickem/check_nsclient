@@ -3,6 +3,7 @@ mod config;
 mod constants;
 mod debug;
 mod fleet;
+mod llm;
 mod nagios;
 mod nrpe;
 mod nsclient;
@@ -111,6 +112,19 @@ async fn main() -> anyhow::Result<()> {
         Commands::Profile { command } => {
             let output_sink = Box::new(PrintRender::new());
             route_profile(
+                Rendering::new(
+                    output_format.clone(),
+                    cli.output_style,
+                    cli.output_long,
+                    output_sink,
+                ),
+                command,
+            )
+            .await?
+        }
+        Commands::Llm { command } => {
+            let output_sink = Box::new(PrintRender::new());
+            llm::commands::route_llm(
                 Rendering::new(
                     output_format.clone(),
                     cli.output_style,

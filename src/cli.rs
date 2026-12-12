@@ -349,6 +349,49 @@ pub enum Commands {
     },
     /// Communicate with an NSClient++ fleet server
     Fleet(FleetCommandOptions),
+    /// Manage the language models that explain failed checks (`checks execute-with-context --explain`)
+    Llm {
+        #[command(subcommand)]
+        command: LlmCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LlmCommands {
+    /// Store a language model to explain failed checks with
+    ///
+    /// The first one stored becomes the default; pick another with `--llm ID` on
+    /// `checks execute-with-context`. The API key is prompted for unless --api-key is given,
+    /// and kept in the system keyring. Examples:
+    ///
+    ///   check_nsclient llm login claude --provider anthropic
+    ///   check_nsclient llm login chatgpt --provider openai --model gpt-4o-mini
+    ///   check_nsclient llm login local --provider ollama --model llama3.1 --url http://10.0.0.5:11434
+    Login {
+        /// Profile ID to store the model under
+        #[arg(default_value = "default")]
+        id: String,
+        /// anthropic (Claude), openai (ChatGPT, or anything that speaks its API) or ollama
+        #[arg(long)]
+        provider: String,
+        /// The model; the provider's default when omitted (claude-haiku-5-5, gpt-4o-mini, llama3.1)
+        #[arg(long)]
+        model: Option<String>,
+        /// The provider's base URL, for an OpenAI-compatible gateway or an Ollama on another host
+        #[arg(long)]
+        url: Option<String>,
+        /// API key. Prompted for when omitted (except for ollama), so it stays out of shell history
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Remove a stored language model and its API key
+    Logout {
+        /// Profile ID to remove
+        #[arg(default_value = "default")]
+        id: String,
+    },
+    /// List the stored language models
+    List {},
 }
 
 #[derive(Args)]
@@ -527,11 +570,16 @@ pub enum ChecksCommand {
     /// prints it and that document is written to the file, only when the check
     /// failed. Either way the exit code is the check's.
     ///
+    /// With --explain the check's output, the failure and its context (and the
+    /// agent's facts) are sent to a language model, and its explanation is printed
+    /// after the context, or added to the document as `explanation`.
+    ///
     /// Needs `failures.list` on the agent, and `capture metrics` / `capture
     /// diagnostics` under [/settings/core/failed checks] for the context to hold
     /// anything. Options go before the check name:
     ///
     ///   check_nsclient nsclient -p web01 checks execute-with-context --context-file /tmp/ctx.json check_cpu
+    ///   check_nsclient nsclient -p web01 checks execute-with-context --explain check_cpu
     #[command(
         trailing_var_arg = true,
         after_help = connect_help!("execute-with-context --context-file /tmp/ctx.json check_cpu")
@@ -541,6 +589,14 @@ pub enum ChecksCommand {
         /// check fails, and print the check in Nagios format
         #[arg(long, value_name = "FILE")]
         context_file: Option<String>,
+        /// When the check fails, ask a language model to explain the failure from its
+        /// context (see `check_nsclient llm login`)
+        #[arg(long)]
+        explain: bool,
+        /// The LLM profile to explain with; the default one when omitted. LLM_PROVIDER,
+        /// LLM_MODEL, LLM_BASE_URL and LLM_API_KEY override it field by field
+        #[arg(long, value_name = "ID", requires = "explain")]
+        llm: Option<String>,
         /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
@@ -1001,6 +1057,9 @@ mod tests {
             "execute-with-context",
             "--context-file",
             "ctx.json",
+            "--explain",
+            "--llm",
+            "claude",
             "check_cpu",
             "--warning=load>80",
         ]);
@@ -1011,6 +1070,8 @@ mod tests {
             command:
                 ChecksCommand::ExecuteWithContext {
                     context_file,
+                    explain,
+                    llm,
                     id,
                     args,
                 },
@@ -1019,6 +1080,8 @@ mod tests {
             panic!("not execute-with-context");
         };
         assert_eq!(context_file.as_deref(), Some("ctx.json"));
+        assert!(explain);
+        assert_eq!(llm.as_deref(), Some("claude"));
         assert_eq!(id, "check_cpu");
         assert_eq!(args, vec![("warning".to_string(), "load>80".to_string())]);
 
@@ -1029,6 +1092,8 @@ mod tests {
                 command: NSClientCommands::Checks {
                     command: ChecksCommand::ExecuteWithContext {
                         context_file: None,
+                        explain: false,
+                        llm: None,
                         ..
                     }
                 },

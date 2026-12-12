@@ -47,12 +47,78 @@ standard error and no file is written.
 In both modes the exit code is the check's own (0-3). A failed context lookup
 never changes the state your monitoring system sees.
 
+## Explaining the failure
+
+Add `--explain` to have a language model explain the failure from its context.
+This is the same explanation `fleet explain` gives, with the same prompt,
+answer format and redaction, but it runs from your machine and needs no fleet
+server:
+
+```
+check_nsclient nsclient -p web01 checks execute-with-context --explain check_cpu "warning=load > 80"
+```
+
+When the check fails, the command sends the check's output, the failure entry,
+the metrics and diagnostics recorded with it, and the agent's inventory facts
+(if they can be read) to the model. The text output ends with the explanation:
+a summary, the relevant evidence, likely causes, suggested checks and how
+confident the model is. With `--json` or `--yaml` it is added to the document
+as `explanation`, with `--context-file` it is written to the file, and if the
+model could not be asked, `explanation_error` (or `No explanation:` in text)
+gives the reason. An OK check is never sent anywhere, and the exit code is
+always the check's.
+
+### Choosing a model
+
+Store a model once with `check_nsclient llm login`. The first one stored is
+the default, and `--llm ID` picks another:
+
+```
+check_nsclient llm login claude --provider anthropic                 # Claude, key prompted for
+check_nsclient llm login chatgpt --provider openai --model gpt-4o-mini
+check_nsclient llm login local --provider ollama --model llama3.1   # no key, nothing leaves your network
+check_nsclient llm list
+check_nsclient nsclient -p web01 checks execute-with-context --explain --llm local check_cpu
+```
+
+| Provider | Endpoint | Key | Default model |
+|----------|----------|-----|---------------|
+| `anthropic` (or `claude`) | `https://api.anthropic.com/v1/messages` | required | `claude-haiku-5-5` |
+| `openai` (or `chatgpt`) | `https://api.openai.com/v1/chat/completions` | required | `gpt-4o-mini` |
+| `ollama` | `http://127.0.0.1:11434/api/chat` | not needed | `llama3.1` |
+
+`--url` points a profile at another endpoint: an Ollama on another host, or
+anything that speaks the OpenAI Chat Completions API (Azure OpenAI, vLLM,
+llama.cpp's server, an in-house gateway) with `--provider openai`. The key is
+kept in the system keyring. `check_nsclient llm logout ID` removes a profile
+and its key.
+
+Without a stored profile, or to override one, set the same variables the fleet
+server reads: `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL` and `LLM_API_KEY`.
+Each one overrides the profile's value on its own. If `LLM_PROVIDER` names a
+different provider than the profile, the profile's model, URL and key are not
+used.
+
+A model call can take tens of seconds, and longer with a local model on modest
+hardware. It is given up after 120 seconds.
+
+### What is sent
+
+The model sees the check's output and arguments, the metrics snapshot, the
+diagnostics tables (process and service names, event log messages, paths) and
+the host's inventory. Values that look like credentials (`password=…`,
+`token: …`, `Authorization: …`, PEM private keys) are masked first, but that
+is a coarse filter, not a guarantee. Use `ollama` when the data must not leave
+your network. The prompt treats everything from the host as untrusted data,
+and the model has no tools, so the worst a crafted event log message can do
+is mislead the explanation.
+
 ## Requirements on the agent
 
 * NSClient++ with the failed-check log (on by default) and the
   `/api/v2/failures` routes.
 * A REST user with `failures.list` in addition to the privileges for running
-  checks.
+  checks (and the facts privilege for `--explain` to include the inventory).
 * To get any snapshots, turn on capture under
   `[/settings/core/failed checks]`. Otherwise `context.state` is `disabled`:
 

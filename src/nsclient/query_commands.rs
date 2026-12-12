@@ -1,4 +1,6 @@
 use crate::cli::ChecksCommand;
+use crate::llm::prompt::{ExplainInput, FactsDocument};
+use crate::llm::{self, ExplainResult, LlmConfig};
 use crate::nsclient::api::ApiClientApi;
 use crate::nsclient::failures_commands::{NO_FAILURES_API, render_context};
 use crate::nsclient::messages::{
@@ -16,6 +18,7 @@ pub async fn route_query_commands(
     output: Rendering,
     api: Box<dyn ApiClientApi>,
     command: &ChecksCommand,
+    host: &str,
 ) -> anyhow::Result<i32> {
     match &command {
         ChecksCommand::List { long } => match api.list_queries().await {
@@ -76,9 +79,29 @@ pub async fn route_query_commands(
         }
         ChecksCommand::ExecuteWithContext {
             context_file,
+            explain,
+            llm,
             id,
             args,
-        } => execute_with_context(&output, api.as_ref(), id, args, context_file.as_deref()).await,
+        } => {
+            refuse_options_after_the_check(id, args)?;
+            // Resolved before the check runs: a missing key is a mistake to fix now, not a
+            // reason found after the check already failed.
+            let model = match explain {
+                true => Some(LlmConfig::resolve(llm.as_deref())?),
+                false => None,
+            };
+            let explain = model.as_ref().map(|model| Explain { model, host });
+            execute_with_context(
+                &output,
+                api.as_ref(),
+                id,
+                args,
+                context_file.as_deref(),
+                explain,
+            )
+            .await
+        }
     }
 }
 
@@ -99,6 +122,30 @@ struct CheckWithContext<'a> {
     /// Why the check failed but no context could be fetched.
     #[serde(skip_serializing_if = "Option::is_none")]
     context_error: Option<String>,
+    /// With `--explain`: what the model made of the failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation: Option<ExplainResult>,
+    /// With `--explain`: why there is no explanation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explanation_error: Option<String>,
+}
+
+/// What `--explain` needs: the model, and how to name the host to it.
+#[derive(Debug, Clone, Copy)]
+struct Explain<'a> {
+    model: &'a LlmConfig,
+    host: &'a str,
+}
+
+/// With the trailing arguments going to the check, an option written after the check
+/// name would be sent to the check instead of read here.
+fn refuse_options_after_the_check(id: &str, args: &[(String, String)]) -> anyhow::Result<()> {
+    for option in ["context-file", "explain", "llm"] {
+        if args.iter().any(|(key, _)| key == option) {
+            anyhow::bail!("--{option} must come before the check name ({id})");
+        }
+    }
+    Ok(())
 }
 
 /// Run a check and, when it does not come back OK, fetch its entry from the
@@ -113,12 +160,9 @@ async fn execute_with_context(
     id: &str,
     args: &[(String, String)],
     context_file: Option<&str>,
+    explain: Option<Explain<'_>>,
 ) -> anyhow::Result<i32> {
-    // With the trailing arguments going to the check, an option written after
-    // the check name would be sent to the check instead of read here.
-    if args.iter().any(|(key, _)| key == "context-file") {
-        anyhow::bail!("--context-file must come before the check name ({id})");
-    }
+    refuse_options_after_the_check(id, args)?;
     // Refused before the check runs rather than after it has already failed.
     if context_file.is_none() && output.is_flat() && !output.is_text() {
         anyhow::bail!(
@@ -143,6 +187,8 @@ async fn execute_with_context(
         failure: None,
         context: None,
         context_error: None,
+        explanation: None,
+        explanation_error: None,
     };
     if code != 0 {
         match fetch_failure_context(api, id, code, before).await {
@@ -151,6 +197,14 @@ async fn execute_with_context(
                 document.context = Some(context);
             }
             Err(reason) => document.context_error = Some(reason),
+        }
+        // Explained even without a context: the check's output and the facts still say
+        // something, and the prompt tells the model what is missing.
+        if let Some(explain) = explain {
+            match explain_failure(api, explain, &document).await {
+                Ok(explanation) => document.explanation = Some(explanation),
+                Err(reason) => document.explanation_error = Some(reason),
+            }
         }
     }
 
@@ -172,7 +226,11 @@ async fn execute_with_context(
     }
     if let Some(reason) = &document.context_error {
         eprintln!("No failure context for {id}: {reason}");
-    } else if document.failure.is_some() {
+    }
+    if let Some(reason) = &document.explanation_error {
+        eprintln!("No explanation for {id}: {reason}");
+    }
+    if document.failure.is_some() || document.explanation.is_some() {
         let json = serde_json::to_string_pretty(&document)? + "\n";
         if let Err(e) = std::fs::write(path, json) {
             eprintln!("Failed to write the failure context to {path}: {e}");
@@ -195,9 +253,24 @@ fn render_check_with_context(
     if let Some(reason) = &document.context_error {
         output.print(&format!("\nNo failure context: {reason}"));
     }
-    let (Some(failure), Some(context)) = (&document.failure, &document.context) else {
-        return Ok(());
-    };
+    if let (Some(failure), Some(context)) = (&document.failure, &document.context) {
+        render_failure(output, failure, context)?;
+    }
+    if let Some(reason) = &document.explanation_error {
+        output.print(&format!("\nNo explanation: {reason}"));
+    }
+    if let Some(explanation) = &document.explanation {
+        render_explanation(output, explanation);
+    }
+    Ok(())
+}
+
+/// The log entry and the context, as `failures context` shows it.
+fn render_failure(
+    output: &Rendering,
+    failure: &FailedCheck,
+    context: &FailureContext,
+) -> anyhow::Result<()> {
     let mut heading = format!("\nFailure {}", failure.index);
     if !failure.date.is_empty() {
         heading.push_str(&format!(" at {}", failure.date));
@@ -213,6 +286,66 @@ fn render_check_with_context(
     output.print(&heading);
     output.print("");
     render_context(output, context, None, &false)
+}
+
+/// The model's explanation, after everything else: it is what a person reads first when
+/// the output stops scrolling.
+fn render_explanation(output: &Rendering, result: &ExplainResult) {
+    let x = &result.explanation;
+    let mut s = format!(
+        "\nExplanation ({}/{}, confidence {}):\n{}\n",
+        result.provider, result.model, x.confidence, x.summary
+    );
+    for (title, items) in [
+        ("Relevant evidence", &x.relevant_evidence),
+        ("Likely causes", &x.likely_causes),
+        ("Suggested checks", &x.suggested_checks),
+    ] {
+        if !items.is_empty() {
+            s.push_str(&format!("\n{title}:\n"));
+            for item in items {
+                s.push_str(&format!("  - {item}\n"));
+            }
+        }
+    }
+    s.push_str("\nWritten by a language model; check it against the evidence before acting on it.");
+    output.print(&s);
+}
+
+/// Ask the model about this failure: the check's output, the log entry, the context and,
+/// when they can be read, the agent's facts.
+async fn explain_failure(
+    api: &dyn ApiClientApi,
+    explain: Explain<'_>,
+    document: &CheckWithContext<'_>,
+) -> Result<ExplainResult, String> {
+    let error = document
+        .check
+        .lines
+        .iter()
+        .map(|line| line.render_nagios())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Best effort: an explanation without the inventory is still worth having, and the
+    // prompt says the facts are missing.
+    let facts: Vec<FactsDocument> = match api.get_facts("").await {
+        Ok(facts) if facts.found => vec![FactsDocument {
+            source: "agent".to_string(),
+            collected_at: Some(facts.collected.clone()).filter(|c| !c.is_empty()),
+            facts: facts.facts,
+        }],
+        _ => Vec::new(),
+    };
+    let input = ExplainInput {
+        error: &error,
+        host: explain.host,
+        failure: document.failure.as_ref(),
+        context: document.context.as_ref(),
+        facts: &facts,
+    };
+    llm::explain(explain.model, &input)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Find this run's entry in the failed-check log and fetch its context.
@@ -366,9 +499,14 @@ mod tests {
             .returning(|| Ok(vec![sample_query()]));
         let (output, output_ref) = rendering(OutputFormat::Text);
 
-        route_query_commands(output, Box::new(api), &ChecksCommand::List { long: false })
-            .await
-            .unwrap();
+        route_query_commands(
+            output,
+            Box::new(api),
+            &ChecksCommand::List { long: false },
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             output_ref.borrow().as_str(),
@@ -388,9 +526,14 @@ mod tests {
             .returning(|| Ok(vec![sample_query()]));
         let (output, output_ref) = rendering(OutputFormat::Text);
 
-        route_query_commands(output, Box::new(api), &ChecksCommand::List { long: true })
-            .await
-            .unwrap();
+        route_query_commands(
+            output,
+            Box::new(api),
+            &ChecksCommand::List { long: true },
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert!(output_ref.borrow().contains("Checks the CPU"));
     }
@@ -418,6 +561,7 @@ mod tests {
             &ChecksCommand::Show {
                 id: "check_cpu".into(),
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -475,6 +619,7 @@ Even the boring ones."
                 id: "check_drivesize".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -510,6 +655,7 @@ Even the boring ones."
                 id: "check_drivesize".into(),
                 long: true,
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -540,6 +686,7 @@ Even the boring ones."
                 id: "alias_disk".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -566,6 +713,7 @@ Even the boring ones."
                 id: "check_ok".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -597,6 +745,7 @@ Even the boring ones."
                 id: "check_drivesize".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -621,6 +770,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap_err();
@@ -645,6 +795,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap_err();
@@ -670,6 +821,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 long: false,
             },
+            "web01",
         )
         .await
         .unwrap_err();
@@ -715,6 +867,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 args: vec![("warning".into(), "80".into())],
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -764,6 +917,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 args: vec![],
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -789,6 +943,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 args: vec![],
             },
+            "web01",
         )
         .await
         .unwrap();
@@ -804,10 +959,14 @@ Even the boring ones."
         let mut api = MockApiClientApiImpl::new();
         api.expect_list_queries().returning(|| Ok(vec![]));
         let (output, _) = rendering(OutputFormat::Json);
-        let code =
-            route_query_commands(output, Box::new(api), &ChecksCommand::List { long: false })
-                .await
-                .unwrap();
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &ChecksCommand::List { long: false },
+            "web01",
+        )
+        .await
+        .unwrap();
         assert_eq!(code, 0);
     }
 
@@ -825,6 +984,7 @@ Even the boring ones."
                 id: "check_cpu".into(),
                 args: vec![],
             },
+            "web01",
         )
         .await
         .unwrap_err();
@@ -877,6 +1037,8 @@ Even the boring ones."
     fn execute_with_context_command(context_file: Option<String>) -> ChecksCommand {
         ChecksCommand::ExecuteWithContext {
             context_file,
+            explain: false,
+            llm: None,
             id: "check_cpu".into(),
             args: vec![],
         }
@@ -901,9 +1063,14 @@ Even the boring ones."
             });
         let (output, out) = rendering(OutputFormat::Json);
 
-        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(code, 2);
         let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
@@ -954,9 +1121,14 @@ Even the boring ones."
             .returning(|_| Ok(Some(sample_context())));
         let (output, out) = rendering(OutputFormat::Text);
 
-        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(code, 2);
         let rendered = out.borrow();
@@ -991,9 +1163,14 @@ Even the boring ones."
             }))))
         });
         let (output, out) = rendering(OutputFormat::Text);
-        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
         let rendered = out.borrow().clone();
         assert!(
             rendered.contains("No metrics captured (disabled)"),
@@ -1006,9 +1183,14 @@ Even the boring ones."
         api.expect_execute_query_nagios()
             .returning(|_, _| Ok(nagios_result("CRITICAL")));
         let (output, out) = rendering(OutputFormat::Text);
-        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
         assert!(
             out.borrow()
                 .contains("\nNo failure context: the agent does not record failed checks"),
@@ -1022,9 +1204,14 @@ Even the boring ones."
         let mut api = MockApiClientApiImpl::new();
         api.expect_execute_query_nagios().never();
         let (output, _) = rendering(OutputFormat::Csv);
-        let err = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap_err();
+        let err = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("csv cannot hold"), "{err}");
     }
 
@@ -1039,9 +1226,14 @@ Even the boring ones."
         api.expect_get_failure_context().never();
         let (output, out) = rendering(OutputFormat::Yaml);
 
-        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(code, 0);
         let rendered = out.borrow();
@@ -1059,9 +1251,14 @@ Even the boring ones."
             .returning(|_, _| Ok(nagios_result("WARNING")));
         let (output, out) = rendering(OutputFormat::Json);
 
-        let code = route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        let code = route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(code, 1);
         let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
@@ -1079,9 +1276,14 @@ Even the boring ones."
             api.expect_execute_query_nagios()
                 .returning(|_, _| Ok(nagios_result("CRITICAL")));
             let (output, out) = rendering(OutputFormat::Json);
-            route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-                .await
-                .unwrap();
+            route_query_commands(
+                output,
+                Box::new(api),
+                &execute_with_context_command(None),
+                "web01",
+            )
+            .await
+            .unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
             parsed["context_error"].as_str().unwrap().to_string()
         };
@@ -1093,9 +1295,14 @@ Even the boring ones."
         // A WARNING entry is not this CRITICAL run.
         let api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 1)]);
         let (output, out) = rendering(OutputFormat::Json);
-        route_query_commands(output, Box::new(api), &execute_with_context_command(None))
-            .await
-            .unwrap();
+        route_query_commands(
+            output,
+            Box::new(api),
+            &execute_with_context_command(None),
+            "web01",
+        )
+        .await
+        .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
         assert!(
             parsed["context_error"]
@@ -1122,6 +1329,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
+            "web01",
         )
         .await
         .unwrap();
@@ -1153,6 +1361,7 @@ Even the boring ones."
             output,
             Box::new(api),
             &execute_with_context_command(Some(file.to_string_lossy().into_owned())),
+            "web01",
         )
         .await
         .unwrap();
@@ -1170,12 +1379,229 @@ Even the boring ones."
             Box::new(api),
             &ChecksCommand::ExecuteWithContext {
                 context_file: None,
+                explain: false,
+                llm: None,
                 id: "check_cpu".into(),
-                args: vec![("context-file".into(), "ctx.json".into())],
+                args: vec![("explain".into(), "".into())],
             },
+            "web01",
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("before the check name"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("--explain must come before the check name"),
+            "{err}"
+        );
+    }
+
+    async fn model_server(status: u16, body: serde_json::Value) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/api/chat"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn ollama(server: &wiremock::MockServer) -> LlmConfig {
+        LlmConfig {
+            provider: llm::ProviderKind::Ollama,
+            model: "llama3.1".into(),
+            base_url: Some(server.uri()),
+            api_key: None,
+        }
+    }
+
+    fn explained_api() -> MockApiClientApiImpl {
+        let mut api = api_with_failure("CRITICAL", vec![failure(12, 0, "WEBServer:admin", 2)]);
+        api.expect_get_failure_context()
+            .returning(|_| Ok(Some(sample_context())));
+        api.expect_get_facts()
+            .withf(|path| path.is_empty())
+            .times(1)
+            .returning(|_| Err(anyhow!("facts are off")));
+        api
+    }
+
+    fn model_answer() -> serde_json::Value {
+        serde_json::json!({"message": {"content": serde_json::json!({
+            "summary": "indexer.exe is using most of the CPU.",
+            "relevant_evidence": ["processes.top_cpu: indexer.exe at 87.5%"],
+            "likely_causes": ["A search index rebuild"],
+            "suggested_checks": ["Check whether a reindex is running"],
+            "confidence": "medium"
+        }).to_string()}})
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_explains_a_failure_after_the_context() {
+        let server = model_server(200, model_answer()).await;
+        let model = ollama(&server);
+        let (output, out) = rendering(OutputFormat::Text);
+        let code = execute_with_context(
+            &output,
+            &explained_api(),
+            "check_cpu",
+            &[],
+            None,
+            Some(Explain {
+                model: &model,
+                host: "web01 (https://web01:8443)",
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 2);
+        let rendered = out.borrow().clone();
+        let explanation = rendered
+            .find("Explanation (ollama/llama3.1, confidence medium):\nindexer.exe is using most of the CPU.")
+            .unwrap_or_else(|| panic!("{rendered}"));
+        assert!(explanation > rendered.find("Diagnostics: processes.top_cpu").unwrap());
+        for expected in [
+            "Likely causes:\n  - A search index rebuild",
+            "Suggested checks:\n  - Check whether a reindex is running",
+            "Written by a language model",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        // The model was given the check, the failure and its context.
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        let prompt = body["messages"][1]["content"].as_str().unwrap();
+        for expected in [
+            "WARNING: CPU load is high.",
+            "Host: web01 (https://web01:8443)",
+            "Check: check_cpu",
+            "indexer.exe | 87.5",
+            "No inventory facts could be read",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "missing {expected:?} in:\n{prompt}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_with_context_puts_the_explanation_in_the_document_and_the_file() {
+        let server = model_server(200, model_answer()).await;
+        let model = ollama(&server);
+        let (output, out) = rendering(OutputFormat::Json);
+        execute_with_context(
+            &output,
+            &explained_api(),
+            "check_cpu",
+            &[],
+            None,
+            Some(Explain {
+                model: &model,
+                host: "web01",
+            }),
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out.borrow()).unwrap();
+        assert_eq!(
+            parsed["explanation"]["summary"],
+            "indexer.exe is using most of the CPU."
+        );
+        assert_eq!(parsed["explanation"]["provider"], "ollama");
+        assert_eq!(parsed["failure"]["index"], 12);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ctx.json");
+        let (output, out) = rendering(OutputFormat::Text);
+        execute_with_context(
+            &output,
+            &explained_api(),
+            "check_cpu",
+            &[],
+            Some(&file.to_string_lossy()),
+            Some(Explain {
+                model: &model,
+                host: "web01",
+            }),
+        )
+        .await
+        .unwrap();
+        // stdout stays the Nagios output.
+        assert_eq!(
+            out.borrow().as_str(),
+            "WARNING: CPU load is high.|'total 5m'=85%;80;90\nsecond line\n"
+        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(written["explanation"]["confidence"], "medium");
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_is_reported_and_the_exit_code_is_the_checks() {
+        let server = model_server(
+            404,
+            serde_json::json!({"error": "model 'llama3.1' not found"}),
+        )
+        .await;
+        let model = ollama(&server);
+        let (output, out) = rendering(OutputFormat::Text);
+        let code = execute_with_context(
+            &output,
+            &explained_api(),
+            "check_cpu",
+            &[],
+            None,
+            Some(Explain {
+                model: &model,
+                host: "web01",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 2);
+        let rendered = out.borrow().clone();
+        assert!(
+            rendered.contains("No explanation: the model provider rejected the request (404)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("not found"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn an_ok_check_is_not_explained() {
+        let mut api = MockApiClientApiImpl::new();
+        api.expect_list_failures()
+            .returning(|_| Ok(Some(log(11, vec![]))));
+        api.expect_execute_query_nagios()
+            .returning(|_, _| Ok(nagios_result("OK")));
+        api.expect_get_facts().never();
+        let model = LlmConfig {
+            provider: llm::ProviderKind::Ollama,
+            model: "m".into(),
+            // Nothing listens here: a call would fail the test with a transport error.
+            base_url: Some("http://127.0.0.1:9".into()),
+            api_key: None,
+        };
+        let (output, out) = rendering(OutputFormat::Json);
+        let code = execute_with_context(
+            &output,
+            &api,
+            "check_cpu",
+            &[],
+            None,
+            Some(Explain {
+                model: &model,
+                host: "web01",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(!out.borrow().contains("explanation"), "{}", out.borrow());
     }
 }
