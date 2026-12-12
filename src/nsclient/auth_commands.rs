@@ -58,19 +58,9 @@ pub async fn route_auth_commands(
             ca,
         } => {
             let password = resolve_password(password)?;
-            let key = match login_and_fetch_key(
-                url,
-                username,
-                &password,
-                *insecure,
-                ca.to_owned(),
-                options,
-            )
-            .await
-            {
-                Ok(key) => key,
-                Err(e) => anyhow::bail!("Failed to login: {:#}", e),
-            };
+            let key =
+                login_and_fetch_key(url, username, &password, *insecure, ca.to_owned(), options)
+                    .await?;
             if let Err(e) = config::add_nsclient_profile(
                 id,
                 url,
@@ -91,7 +81,7 @@ pub async fn route_auth_commands(
                 None => anyhow::bail!("Profile with id '{id}' does not exist"),
             };
             let password = config::get_password(id)?;
-            let key = match login_and_fetch_key(
+            let key = login_and_fetch_key(
                 &profile.url,
                 &profile.username,
                 &password,
@@ -100,10 +90,7 @@ pub async fn route_auth_commands(
                 options,
             )
             .await
-            {
-                Ok(key) => key,
-                Err(e) => anyhow::bail!("Failed to login: {:#}", e),
-            };
+            .map_err(|e| anyhow::anyhow!("Failed to refresh profile '{id}': {e:#}"))?;
             config::update_token(id, &key)?;
             output.print("Token successfully refreshed");
             Ok(())

@@ -53,9 +53,21 @@ pub struct Cli {
     #[arg(long, value_enum, default_value_t = OutputStyle::Rounded)]
     pub output_style: OutputStyle,
 
-    /// Set the output format (text, json, yaml or csv)
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-    pub output: OutputFormat,
+    /// Set the output format: text (the default), json, yaml or csv
+    #[arg(long, value_enum, global = true)]
+    pub output: Option<OutputFormat>,
+
+    /// Output JSON (same as --output json)
+    #[arg(long, global = true, conflicts_with_all = ["output", "yaml", "csv"])]
+    pub json: bool,
+
+    /// Output YAML (same as --output yaml)
+    #[arg(long, global = true, conflicts_with_all = ["output", "json", "csv"])]
+    pub yaml: bool,
+
+    /// Output CSV (same as --output csv)
+    #[arg(long, global = true, conflicts_with_all = ["output", "json", "yaml"])]
+    pub csv: bool,
 
     /// Use WSL workarounds for keyring (token storage)
     #[arg(long)]
@@ -63,6 +75,30 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub(crate) command: Commands,
+}
+
+impl Cli {
+    /// The output format asked for, with `--json`, `--yaml` and `--csv` read as
+    /// the `--output` they stand for; text when none is given.
+    ///
+    /// clap refuses two of them on the same level, but these are global, and
+    /// one before `nsclient` and another after it reach here both set.
+    pub fn output_format(&self) -> anyhow::Result<OutputFormat> {
+        let given: Vec<OutputFormat> = [
+            self.output.clone(),
+            self.json.then_some(OutputFormat::Json),
+            self.yaml.then_some(OutputFormat::Yaml),
+            self.csv.then_some(OutputFormat::Csv),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match given.as_slice() {
+            [] => Ok(OutputFormat::Text),
+            [format] => Ok(format.clone()),
+            _ => anyhow::bail!("Only one of --output, --json, --yaml and --csv can be given"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -76,10 +112,11 @@ pub enum NSClientCommands {
         #[command(subcommand)]
         command: ModulesCommand,
     },
-    /// Execute and show queries
-    Queries {
+    /// Execute and show checks (`queries` still works as an alias)
+    #[command(alias = "queries")]
+    Checks {
         #[command(subcommand)]
-        command: QueriesCommand,
+        command: ChecksCommand,
     },
     /// List query aliases
     Aliases {
@@ -418,9 +455,33 @@ pub enum ModulesCommand {
     },
 }
 
+/// The "which agent" part of the help for the commands that run a check.
+///
+/// The agent is not an option of the check: it is the profile, chosen on
+/// `nsclient` before `checks`, which people miss when they look for a `--host`.
+macro_rules! connect_help {
+    ($example:literal) => {
+        concat!(
+            "Connecting:\n",
+            "  The agent the check runs on comes from a profile, not from this command.\n",
+            "  Store an agent's URL and credentials once (the first profile becomes the default):\n",
+            "\n",
+            "    check_nsclient nsclient auth login web01 --url https://web01.example.com:8443 --username admin\n",
+            "\n",
+            "  Then pick it with -p/--profile on `nsclient`, before `checks`:\n",
+            "\n",
+            "    check_nsclient nsclient -p web01 checks ",
+            $example,
+            "\n",
+            "\n",
+            "  Without -p the default profile is used (change it with `check_nsclient profile set-default`).",
+        )
+    };
+}
+
 #[derive(Subcommand)]
-pub enum QueriesCommand {
-    /// List queries
+pub enum ChecksCommand {
+    /// List checks
     List {
         /// Show all information (same as --output-long)
         #[arg(short, long)]
@@ -439,16 +500,48 @@ pub enum QueriesCommand {
         long: bool,
     },
     /// Execute a query (show output)
-    #[command(trailing_var_arg = true)]
+    #[command(trailing_var_arg = true, after_help = connect_help!("execute check_cpu \"warning=load > 80\""))]
     Execute {
+        /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Arguments to pass to the query (use KEY=VALUE, --KEY=VALUE or bare KEY for boolean flags)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
         args: Vec<(String, String)>,
     },
     /// Execute a query (Nagios compatible output)
-    #[command(trailing_var_arg = true)]
+    #[command(trailing_var_arg = true, after_help = connect_help!("execute-nagios check_cpu \"warning=load > 80\""))]
     ExecuteNagios {
+        /// The check to run: a command such as check_cpu, or an alias
+        id: String,
+        /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
+        #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
+        args: Vec<(String, String)>,
+    },
+    /// Execute a query (Nagios compatible exit code) and, if it fails, fetch the
+    /// metrics and diagnostics the agent recorded with the failure
+    ///
+    /// Without --context-file the check is printed as execute-nagios prints it,
+    /// followed by the failure, the metrics and the diagnostics at the time as
+    /// tables; --json or --yaml print the check and its context as one document
+    /// instead. With --context-file the check is printed as execute-nagios
+    /// prints it and that document is written to the file, only when the check
+    /// failed. Either way the exit code is the check's.
+    ///
+    /// Needs `failures.list` on the agent, and `capture metrics` / `capture
+    /// diagnostics` under [/settings/core/failed checks] for the context to hold
+    /// anything. Options go before the check name:
+    ///
+    ///   check_nsclient nsclient -p web01 checks execute-with-context --context-file /tmp/ctx.json check_cpu
+    #[command(
+        trailing_var_arg = true,
+        after_help = connect_help!("execute-with-context --context-file /tmp/ctx.json check_cpu")
+    )]
+    ExecuteWithContext {
+        /// Write the check and its failure context (JSON) to this file when the
+        /// check fails, and print the check in Nagios format
+        #[arg(long, value_name = "FILE")]
+        context_file: Option<String>,
+        /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
@@ -849,11 +942,11 @@ mod tests {
     fn query_args(cli: &Cli) -> (&str, &[(String, String)]) {
         match &cli.command {
             Commands::NSClient(opts) => match &opts.command {
-                NSClientCommands::Queries {
-                    command: QueriesCommand::Execute { id, args },
+                NSClientCommands::Checks {
+                    command: ChecksCommand::Execute { id, args },
                 } => (id, args),
-                NSClientCommands::Queries {
-                    command: QueriesCommand::ExecuteNagios { id, args },
+                NSClientCommands::Checks {
+                    command: ChecksCommand::ExecuteNagios { id, args },
                 } => (id, args),
                 _ => panic!("not a query execute command"),
             },
@@ -865,7 +958,7 @@ mod tests {
     fn execute_accepts_hyphenated_key_value_arguments() {
         let cli = parse(&[
             "nsclient",
-            "queries",
+            "queries", // the old name, kept as an alias of `checks`
             "execute",
             "check_cpu",
             "--warning=load>80",
@@ -890,7 +983,7 @@ mod tests {
     fn execute_nagios_accepts_hyphenated_key_value_arguments() {
         let cli = parse(&[
             "nsclient",
-            "queries",
+            "checks",
             "execute-nagios",
             "check_memory",
             "--critical=used>90%",
@@ -898,6 +991,50 @@ mod tests {
         let (id, args) = query_args(&cli);
         assert_eq!(id, "check_memory");
         assert_eq!(args, &[("critical".to_string(), "used>90%".to_string())]);
+    }
+
+    #[test]
+    fn execute_with_context_takes_options_before_the_check() {
+        let cli = parse(&[
+            "nsclient",
+            "checks",
+            "execute-with-context",
+            "--context-file",
+            "ctx.json",
+            "check_cpu",
+            "--warning=load>80",
+        ]);
+        let Commands::NSClient(opts) = cli.command else {
+            panic!("not an nsclient command");
+        };
+        let NSClientCommands::Checks {
+            command:
+                ChecksCommand::ExecuteWithContext {
+                    context_file,
+                    id,
+                    args,
+                },
+        } = opts.command
+        else {
+            panic!("not execute-with-context");
+        };
+        assert_eq!(context_file.as_deref(), Some("ctx.json"));
+        assert_eq!(id, "check_cpu");
+        assert_eq!(args, vec![("warning".to_string(), "load>80".to_string())]);
+
+        let cli = parse(&["nsclient", "checks", "execute-with-context", "check_cpu"]);
+        assert!(matches!(
+            cli.command,
+            Commands::NSClient(NSClientCommandOptions {
+                command: NSClientCommands::Checks {
+                    command: ChecksCommand::ExecuteWithContext {
+                        context_file: None,
+                        ..
+                    }
+                },
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -915,7 +1052,7 @@ mod tests {
             "5",
             "ping",
         ]);
-        assert!(matches!(cli.output, OutputFormat::Json));
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
         assert!(cli.output_long);
         assert_eq!(cli.debug, 2);
         assert!(cli.wsl);
@@ -928,6 +1065,36 @@ mod tests {
             }
             _ => panic!("not an nsclient command"),
         }
+    }
+
+    #[test]
+    fn format_shorthands_set_the_output_format() {
+        let cli = parse(&["profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Text));
+        let cli = parse(&["--json", "nsclient", "-p", "local", "checks", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
+        let cli = parse(&["--yaml", "profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Yaml));
+        let cli = parse(&["--output", "yaml", "profile", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Yaml));
+        // Also accepted after a sub command, ahead of a check's own arguments.
+        let cli = parse(&["nsclient", "-p", "local", "--csv", "checks", "list"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Csv));
+        let cli = parse(&["nsclient", "checks", "list", "--json"]);
+        assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
+
+        for conflicting in [
+            &["--json", "--yaml", "profile", "list"][..],
+            &["--json", "--output", "csv", "profile", "list"][..],
+        ] {
+            let args = std::iter::once("check_nsclient").chain(conflicting.iter().copied());
+            assert!(Cli::try_parse_from(args).is_err(), "{conflicting:?}");
+        }
+        // On different levels clap lets both through; the format is refused then.
+        let cli = parse(&["--csv", "nsclient", "--yaml", "ping"]);
+        assert!(cli.output_format().is_err());
+        let cli = parse(&["--output", "csv", "nsclient", "--json", "ping"]);
+        assert!(cli.output_format().is_err());
     }
 
     #[test]
@@ -1047,7 +1214,7 @@ mod tests {
             ];
             args.extend(path);
             let cli = parse(&args);
-            assert!(matches!(cli.output, OutputFormat::Json));
+            assert!(matches!(cli.output_format().unwrap(), OutputFormat::Json));
             let Commands::NSClient(options) = cli.command else {
                 panic!("not an nsclient command");
             };

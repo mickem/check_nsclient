@@ -20,6 +20,6 @@ pub async fn login_and_fetch_key(
     )?;
     match api.login().await {
         Ok(details) => Ok(details.key),
-        Err(e) => anyhow::bail!("Failed to login: {:#}", e),
+        Err(e) => anyhow::bail!("Failed to login as {username}: {:#}", e),
     }
 }
