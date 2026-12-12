@@ -76,10 +76,11 @@ pub enum NSClientCommands {
         #[command(subcommand)]
         command: ModulesCommand,
     },
-    /// Execute and show queries
-    Queries {
+    /// Execute and show checks (`queries` still works as an alias)
+    #[command(alias = "queries")]
+    Checks {
         #[command(subcommand)]
-        command: QueriesCommand,
+        command: ChecksCommand,
     },
     /// List query aliases
     Aliases {
@@ -418,9 +419,33 @@ pub enum ModulesCommand {
     },
 }
 
+/// The "which agent" part of the help for the commands that run a check.
+///
+/// The agent is not an option of the check: it is the profile, chosen on
+/// `nsclient` before `checks`, which people miss when they look for a `--host`.
+macro_rules! connect_help {
+    ($example:literal) => {
+        concat!(
+            "Connecting:\n",
+            "  The agent the check runs on comes from a profile, not from this command.\n",
+            "  Store an agent's URL and credentials once (the first profile becomes the default):\n",
+            "\n",
+            "    check_nsclient nsclient auth login web01 --url https://web01.example.com:8443 --username admin\n",
+            "\n",
+            "  Then pick it with -p/--profile on `nsclient`, before `checks`:\n",
+            "\n",
+            "    check_nsclient nsclient -p web01 checks ",
+            $example,
+            "\n",
+            "\n",
+            "  Without -p the default profile is used (change it with `check_nsclient profile set-default`).",
+        )
+    };
+}
+
 #[derive(Subcommand)]
-pub enum QueriesCommand {
-    /// List queries
+pub enum ChecksCommand {
+    /// List checks
     List {
         /// Show all information (same as --output-long)
         #[arg(short, long)]
@@ -439,16 +464,18 @@ pub enum QueriesCommand {
         long: bool,
     },
     /// Execute a query (show output)
-    #[command(trailing_var_arg = true)]
+    #[command(trailing_var_arg = true, after_help = connect_help!("execute check_cpu \"warning=load > 80\""))]
     Execute {
+        /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Arguments to pass to the query (use KEY=VALUE, --KEY=VALUE or bare KEY for boolean flags)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
         args: Vec<(String, String)>,
     },
     /// Execute a query (Nagios compatible output)
-    #[command(trailing_var_arg = true)]
+    #[command(trailing_var_arg = true, after_help = connect_help!("execute-nagios check_cpu \"warning=load > 80\""))]
     ExecuteNagios {
+        /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
@@ -849,11 +876,11 @@ mod tests {
     fn query_args(cli: &Cli) -> (&str, &[(String, String)]) {
         match &cli.command {
             Commands::NSClient(opts) => match &opts.command {
-                NSClientCommands::Queries {
-                    command: QueriesCommand::Execute { id, args },
+                NSClientCommands::Checks {
+                    command: ChecksCommand::Execute { id, args },
                 } => (id, args),
-                NSClientCommands::Queries {
-                    command: QueriesCommand::ExecuteNagios { id, args },
+                NSClientCommands::Checks {
+                    command: ChecksCommand::ExecuteNagios { id, args },
                 } => (id, args),
                 _ => panic!("not a query execute command"),
             },
@@ -865,7 +892,7 @@ mod tests {
     fn execute_accepts_hyphenated_key_value_arguments() {
         let cli = parse(&[
             "nsclient",
-            "queries",
+            "queries", // the old name, kept as an alias of `checks`
             "execute",
             "check_cpu",
             "--warning=load>80",
@@ -890,7 +917,7 @@ mod tests {
     fn execute_nagios_accepts_hyphenated_key_value_arguments() {
         let cli = parse(&[
             "nsclient",
-            "queries",
+            "checks",
             "execute-nagios",
             "check_memory",
             "--critical=used>90%",

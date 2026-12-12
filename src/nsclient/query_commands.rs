@@ -1,60 +1,60 @@
-use crate::cli::QueriesCommand;
+use crate::cli::ChecksCommand;
 use crate::nsclient::api::ApiClientApi;
 use crate::nsclient::messages::{ExecuteNagiosResult, ExecuteResult, QueryHelp, QueryResult};
 use crate::rendering::Rendering;
 
-/// Route a `queries` sub command.
+/// Route a `checks` sub command.
 ///
 /// Returns the process exit code: `execute-nagios` maps the check result to the Nagios
 /// exit code (0-3), everything else returns 0 on success.
 pub async fn route_query_commands(
     output: Rendering,
     api: Box<dyn ApiClientApi>,
-    command: &QueriesCommand,
+    command: &ChecksCommand,
 ) -> anyhow::Result<i32> {
     match &command {
-        QueriesCommand::List { long } => match api.list_queries().await {
+        ChecksCommand::List { long } => match api.list_queries().await {
             Ok(queries) => {
                 output.render_rows(&queries, long, &["description"])?;
                 Ok(0)
             }
             Err(e) => anyhow::bail!("Failed to fetch queries: {:#}", e),
         },
-        &QueriesCommand::Show { id } => match api.get_query(id).await {
+        &ChecksCommand::Show { id } => match api.get_query(id).await {
             Ok(query) => {
                 output.render_single(&query, QueryResult::to_dict)?;
                 Ok(0)
             }
             Err(e) => anyhow::bail!("Failed to fetch query {id}: {:#}", e),
         },
-        &QueriesCommand::Describe { id, long } => match api.get_query_help(id).await {
+        &ChecksCommand::Describe { id, long } => match api.get_query_help(id).await {
             Ok(Some(help)) => {
                 render_help(&output, &help, long)?;
                 Ok(0)
             }
             // The agent answered, and what it said was "nothing here". It
             // cannot tell an unknown query from an agent without the endpoint,
-            // but `queries show` answers on both.
+            // but `checks show` answers on both.
             Ok(None) => anyhow::bail!(
                 concat!(
                     "Nothing to describe for query {id}: either no such query, ",
-                    "or an agent without the endpoint. `queries show {id}` ",
+                    "or an agent without the endpoint. `checks show {id}` ",
                     "works on both."
                 ),
                 id = id
             ),
             // A 404 here is ambiguous: the query may not exist, or the agent
-            // may predate the endpoint. `queries show` answers on both.
+            // may predate the endpoint. `checks show` answers on both.
             Err(e) => anyhow::bail!("Failed to fetch help for query {id}: {:#}", e),
         },
-        &QueriesCommand::Execute { id, args } => match api.execute_query(id, args).await {
+        &ChecksCommand::Execute { id, args } => match api.execute_query(id, args).await {
             Ok(result) => {
                 output.render_single(&result, ExecuteResult::to_dict)?;
                 Ok(0)
             }
             Err(e) => anyhow::bail!("Failed to execute query {id}: {:#}", e),
         },
-        &QueriesCommand::ExecuteNagios { id, args } => {
+        &ChecksCommand::ExecuteNagios { id, args } => {
             match api.execute_query_nagios(id, args).await {
                 Ok(result) => {
                     if output.is_text() {
@@ -156,7 +156,7 @@ mod tests {
             .returning(|| Ok(vec![sample_query()]));
         let (output, output_ref) = rendering(OutputFormat::Text);
 
-        route_query_commands(output, Box::new(api), &QueriesCommand::List { long: false })
+        route_query_commands(output, Box::new(api), &ChecksCommand::List { long: false })
             .await
             .unwrap();
 
@@ -178,7 +178,7 @@ mod tests {
             .returning(|| Ok(vec![sample_query()]));
         let (output, output_ref) = rendering(OutputFormat::Text);
 
-        route_query_commands(output, Box::new(api), &QueriesCommand::List { long: true })
+        route_query_commands(output, Box::new(api), &ChecksCommand::List { long: true })
             .await
             .unwrap();
 
@@ -205,7 +205,7 @@ mod tests {
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Show {
+            &ChecksCommand::Show {
                 id: "check_cpu".into(),
             },
         )
@@ -261,7 +261,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_drivesize".into(),
                 long: false,
             },
@@ -296,7 +296,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_drivesize".into(),
                 long: true,
             },
@@ -326,7 +326,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "alias_disk".into(),
                 long: false,
             },
@@ -352,7 +352,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_ok".into(),
                 long: false,
             },
@@ -383,7 +383,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_drivesize".into(),
                 long: false,
             },
@@ -407,7 +407,7 @@ Even the boring ones."
         let err = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_cpu".into(),
                 long: false,
             },
@@ -431,7 +431,7 @@ Even the boring ones."
         let err = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_cpu".into(),
                 long: false,
             },
@@ -443,7 +443,7 @@ Even the boring ones."
                 .starts_with("Nothing to describe for query check_cpu"),
             "{err}"
         );
-        assert!(err.to_string().contains("queries show check_cpu"), "{err}");
+        assert!(err.to_string().contains("checks show check_cpu"), "{err}");
     }
 
     #[tokio::test]
@@ -456,7 +456,7 @@ Even the boring ones."
         let err = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Describe {
+            &ChecksCommand::Describe {
                 id: "check_cpu".into(),
                 long: false,
             },
@@ -501,7 +501,7 @@ Even the boring ones."
         route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Execute {
+            &ChecksCommand::Execute {
                 id: "check_cpu".into(),
                 args: vec![("warning".into(), "80".into())],
             },
@@ -550,7 +550,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::ExecuteNagios {
+            &ChecksCommand::ExecuteNagios {
                 id: "check_cpu".into(),
                 args: vec![],
             },
@@ -575,7 +575,7 @@ Even the boring ones."
         let code = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::ExecuteNagios {
+            &ChecksCommand::ExecuteNagios {
                 id: "check_cpu".into(),
                 args: vec![],
             },
@@ -595,7 +595,7 @@ Even the boring ones."
         api.expect_list_queries().returning(|| Ok(vec![]));
         let (output, _) = rendering(OutputFormat::Json);
         let code =
-            route_query_commands(output, Box::new(api), &QueriesCommand::List { long: false })
+            route_query_commands(output, Box::new(api), &ChecksCommand::List { long: false })
                 .await
                 .unwrap();
         assert_eq!(code, 0);
@@ -611,7 +611,7 @@ Even the boring ones."
         let err = route_query_commands(
             output,
             Box::new(api),
-            &QueriesCommand::Execute {
+            &ChecksCommand::Execute {
                 id: "check_cpu".into(),
                 args: vec![],
             },

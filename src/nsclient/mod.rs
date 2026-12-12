@@ -138,7 +138,7 @@ pub async fn route_ns_client(
         NSClientCommands::Modules { command } => {
             route_module_commands(output, build_client_from_profile(args)?, command).await?
         }
-        NSClientCommands::Queries { command } => {
+        NSClientCommands::Checks { command } => {
             return route_query_commands(output, build_client_from_profile(args)?, command).await;
         }
         NSClientCommands::Aliases { command } => {
