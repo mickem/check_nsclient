@@ -104,7 +104,14 @@ jobs:
           # zstd. dbus-devel and pkg-config are what the keyring crate links
           # against; cmake and perl are for aws-lc-sys should it build from
           # source; binutils is objdump, for the glibc check below.
-          retry dnf install -y gcc gcc-c++ make cmake perl binutils diffutils git tar zstd dbus-devel pkgconf-pkg-config
+          # --nobest: appstream and baseos are not always published in lockstep.
+          # On 2026-12-13 x86_64 appstream carried gcc 8.5.0-31 while no enabled
+          # repo had the matching libgcc/libgomp/libstdc++, so the install was
+          # refused outright ("nothing provides libgcc >= 8.5.0-31.el8_10")
+          # while the same list resolved on aarch64. With --nobest dnf takes
+          # the older gcc that matches the installed runtime; if nothing is
+          # installable it still fails.
+          retry dnf install -y --nobest gcc gcc-c++ make cmake perl binutils diffutils git tar zstd dbus-devel pkgconf-pkg-config
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
