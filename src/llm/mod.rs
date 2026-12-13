@@ -25,6 +25,7 @@ pub mod ollama;
 pub mod openai;
 pub mod prompt;
 pub mod redact;
+pub mod usage;
 
 use crate::config;
 use async_trait::async_trait;
@@ -96,6 +97,8 @@ pub struct LlmConfig {
     /// Endpoint override. `None` means [`ProviderKind::default_base_url`].
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    /// The stored profile's `--daily-limit`, if it has one.
+    pub daily_limit: Option<usage::DailyLimit>,
 }
 
 // By hand, so the key never ends up in a debug log.
@@ -106,6 +109,7 @@ impl fmt::Debug for LlmConfig {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "…"))
+            .field("daily_limit", &self.daily_limit)
             .finish()
     }
 }
@@ -140,7 +144,22 @@ impl LlmConfig {
             Some(p) => config::get_llm_api_key(&p.id)?,
             None => None,
         };
-        Self::from_parts(stored, stored_key, &|name| std::env::var(name).ok())
+        // The limit stays with the profile even when LLM_* variables override the rest of
+        // it: a cost control should not quietly disappear.
+        let daily_limit = match stored
+            .as_ref()
+            .and_then(|p| Some((p.id.clone(), p.daily_limit?)))
+        {
+            Some((profile, max)) => Some(usage::DailyLimit {
+                profile,
+                max,
+                file: usage::usage_file()?,
+            }),
+            None => None,
+        };
+        let mut cfg = Self::from_parts(stored, stored_key, &|name| std::env::var(name).ok())?;
+        cfg.daily_limit = daily_limit;
+        Ok(cfg)
     }
 
     /// [`Self::resolve`] with the profile, its key and the environment handed in.
@@ -181,6 +200,7 @@ impl LlmConfig {
                 .unwrap_or_else(|| provider.default_model().to_string()),
             base_url: env("LLM_BASE_URL").or(stored.and_then(|p| p.base_url)),
             api_key,
+            daily_limit: None,
         })
     }
 }
@@ -218,6 +238,8 @@ pub enum LlmError {
     Refused(String),
     /// An answer arrived but was not usable.
     Malformed(String),
+    /// No request was sent: the profile's daily limit is used up, or could not be counted.
+    Limit(String),
 }
 
 impl fmt::Display for LlmError {
@@ -240,6 +262,7 @@ impl fmt::Display for LlmError {
             }
             Self::Refused(why) => write!(f, "the model declined to explain this error: {why}"),
             Self::Malformed(why) => write!(f, "the model's answer could not be read: {why}"),
+            Self::Limit(why) => write!(f, "{why}"),
         }
     }
 }
@@ -338,6 +361,9 @@ pub async fn explain(
     cfg: &LlmConfig,
     input: &prompt::ExplainInput<'_>,
 ) -> Result<ExplainResult, LlmError> {
+    if let Some(limit) = &cfg.daily_limit {
+        usage::take(limit, &usage::today_utc()).map_err(LlmError::Limit)?;
+    }
     let http = reqwest::Client::builder()
         .timeout(CALL_TIMEOUT)
         .user_agent(concat!("check_nsclient/", env!("CARGO_PKG_VERSION")))
@@ -392,6 +418,7 @@ mod tests {
             model: "m".into(),
             base_url: None,
             api_key: None,
+            daily_limit: None,
         };
         assert_eq!(cfg.base(), "https://api.openai.com/v1");
         cfg.base_url = Some("https://gw.internal/v1/".into());
@@ -407,8 +434,32 @@ mod tests {
             model: "m".into(),
             base_url: None,
             api_key: Some("sk-ant-secret".into()),
+            daily_limit: None,
         };
         assert!(!format!("{cfg:?}").contains("sk-ant-secret"));
+    }
+
+    #[test]
+    #[serial_test::serial(config)]
+    fn a_stored_daily_limit_survives_an_override_of_the_provider() {
+        let tmp = config::mock_test_config();
+        config::add_llm_profile(
+            config::LlmProfile {
+                id: "claude".into(),
+                provider: "anthropic".into(),
+                model: None,
+                base_url: None,
+                daily_limit: Some(50),
+            },
+            Some("sk-ant-test"),
+        )
+        .unwrap();
+        let cfg = LlmConfig::resolve(Some("claude")).unwrap();
+        let limit = cfg.daily_limit.unwrap();
+        assert_eq!((limit.profile.as_str(), limit.max), ("claude", 50));
+        assert!(limit.file.starts_with(tmp.path()), "{limit:?}");
+        assert!(limit.file.ends_with("llm-usage.json"), "{limit:?}");
+        drop(tmp);
     }
 
     fn profile(provider: &str, model: Option<&str>) -> config::LlmProfile {
@@ -417,6 +468,7 @@ mod tests {
             provider: provider.into(),
             model: model.map(str::to_string),
             base_url: Some("https://gw.internal/v1".into()),
+            daily_limit: None,
         }
     }
 
@@ -553,6 +605,7 @@ mod provider_tests {
             model: "test-model".into(),
             base_url: Some(server.uri()),
             api_key: key.map(str::to_string),
+            daily_limit: None,
         }
     }
 
@@ -700,6 +753,37 @@ mod provider_tests {
         let body: serde_json::Value = requests[0].body_json().unwrap();
         assert!(body["options"]["num_ctx"].as_u64().unwrap() >= 8192);
         assert_eq!(body["format"], prompt::answer_schema());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_once_the_daily_limit_is_used_up() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {"role": "assistant", "content": answer()}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(ProviderKind::Ollama, &server, None);
+        cfg.daily_limit = Some(usage::DailyLimit {
+            profile: "local".into(),
+            max: 2,
+            file: dir.path().join("llm-usage.json"),
+        });
+
+        explain(&cfg, &input()).await.unwrap();
+        explain(&cfg, &input()).await.unwrap();
+        let err = explain(&cfg, &input()).await.unwrap_err();
+        assert!(matches!(err, LlmError::Limit(_)), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("LLM profile 'local' has used its 2 explanations for today"),
+            "{err}"
+        );
+        // `.expect(2)`: the third call never reached the provider.
     }
 
     #[tokio::test]

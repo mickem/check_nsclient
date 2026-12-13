@@ -383,6 +383,11 @@ pub enum LlmCommands {
         /// API key. Prompted for when omitted (except for ollama), so it stays out of shell history
         #[arg(long)]
         api_key: Option<String>,
+        /// Ask the model at most N times a day (UTC) with this profile, to cap the cost.
+        /// Once used up, checks are printed without an explanation until 00:00 UTC.
+        /// No limit when omitted
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        daily_limit: Option<u32>,
     },
     /// Remove a stored language model and its API key
     Logout {
@@ -1163,6 +1168,41 @@ mod tests {
         };
         assert_eq!(id, "check_cpu");
         assert_eq!(args, vec![("warning".to_string(), "load>80".to_string())]);
+    }
+
+    #[test]
+    fn llm_login_takes_a_daily_limit_of_at_least_one() {
+        let cli = parse(&[
+            "llm",
+            "login",
+            "claude",
+            "--provider",
+            "anthropic",
+            "--daily-limit",
+            "50",
+        ]);
+        let Commands::Llm {
+            command: LlmCommands::Login { daily_limit, .. },
+        } = cli.command
+        else {
+            panic!("not llm login");
+        };
+        assert_eq!(daily_limit, Some(50));
+        for bad in ["0", "-1", "lots"] {
+            assert!(
+                Cli::try_parse_from([
+                    "check_nsclient",
+                    "llm",
+                    "login",
+                    "--provider",
+                    "anthropic",
+                    "--daily-limit",
+                    bad,
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

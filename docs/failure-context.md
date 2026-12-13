@@ -153,6 +153,38 @@ used.
 A model call can take tens of seconds, and longer with a local model on modest
 hardware. It is given up after 120 seconds.
 
+### Limiting the cost
+
+A monitoring system runs `--llm` for every failing service on every check
+interval, so a flapping service or an outage across many hosts can add up to
+a lot of paid model calls. `--daily-limit N` on `llm login` caps how many
+requests a profile sends per day:
+
+```
+check_nsclient llm login claude --provider anthropic --daily-limit 200
+```
+
+* Every request sent counts, including ones that fail, since a provider may
+  bill those too. An OK check is never sent and does not count.
+* Once the limit is used up, no request is sent. The check is printed as
+  usual, and the reason goes to standard error (or `explanation_error` in
+  `--json`/`--yaml` output). The exit code is still the check's.
+* The day is a UTC day: the count resets at 00:00 UTC.
+* `check_nsclient llm list` shows how much of each profile's limit is used
+  today.
+* The counts are kept in `llm-usage.json`, next to the configuration file.
+  The file is locked while a count is updated, so checks that run in
+  parallel cannot together go over the limit. If the file cannot be read or
+  written, no request is sent.
+* The count belongs to the user running the command, because each user has
+  their own configuration. Run `llm login` as the user your monitoring system
+  runs checks as.
+* The limit stays in force when `LLM_*` environment variables override the
+  profile's provider, model or URL. Without a stored profile there is no
+  limit.
+* `llm login` replaces the whole profile, so give `--daily-limit` again when
+  you change anything else about it. Without it the profile has no limit.
+
 ### What is sent
 
 The model sees the check's output and arguments, the metrics snapshot, the

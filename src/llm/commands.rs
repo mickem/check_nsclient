@@ -1,6 +1,6 @@
 //! `check_nsclient llm`: the language models `checks execute --llm` and `checks execute-nagios --llm` can use.
 
-use super::ProviderKind;
+use super::{ProviderKind, usage};
 use crate::cli::LlmCommands;
 use crate::config::{self, LlmProfile};
 use crate::rendering::Rendering;
@@ -15,6 +15,7 @@ struct LlmProfileRow {
     model: String,
     url: String,
     api_key: String,
+    daily_limit: String,
     default: String,
 }
 
@@ -26,6 +27,7 @@ pub async fn route_llm(output: Rendering, command: &LlmCommands) -> anyhow::Resu
             model,
             url,
             api_key,
+            daily_limit,
         } => {
             let kind = ProviderKind::parse(provider).ok_or_else(|| {
                 anyhow::anyhow!("'{provider}' is not one of anthropic, openai, ollama")
@@ -50,14 +52,19 @@ pub async fn route_llm(output: Rendering, command: &LlmCommands) -> anyhow::Resu
                 provider: kind.as_str().to_string(),
                 model: model.clone().filter(|m| !m.trim().is_empty()),
                 base_url: url.clone().filter(|u| !u.trim().is_empty()),
+                daily_limit: *daily_limit,
             };
             let shown_model = profile
                 .model
                 .clone()
                 .unwrap_or_else(|| kind.default_model().to_string());
             config::add_llm_profile(profile, api_key.as_deref())?;
+            let limit = match daily_limit {
+                Some(max) => format!(", at most {} a day (UTC)", usage::explanations(*max)),
+                None => String::new(),
+            };
             output.print(&format!(
-                "Stored {}/{shown_model} as LLM profile '{id}'",
+                "Stored {}/{shown_model} as LLM profile '{id}'{limit}",
                 kind.as_str()
             ));
         }
@@ -73,6 +80,8 @@ pub async fn route_llm(output: Rendering, command: &LlmCommands) -> anyhow::Resu
                 );
                 return Ok(());
             }
+            let usage_file = usage::usage_file()?;
+            let today = usage::today_utc();
             let mut rows = Vec::new();
             for p in &profiles {
                 let kind = ProviderKind::parse(&p.provider);
@@ -93,6 +102,13 @@ pub async fn route_llm(output: Rendering, command: &LlmCommands) -> anyhow::Resu
                         "stored".to_string()
                     } else {
                         "none".to_string()
+                    },
+                    daily_limit: match p.daily_limit {
+                        Some(max) => format!(
+                            "{} of {max} used today",
+                            usage::used_today(&usage_file, &p.id, &today)
+                        ),
+                        None => "none".to_string(),
                     },
                     default: if default.as_deref() == Some(p.id.as_str()) {
                         "yes".to_string()

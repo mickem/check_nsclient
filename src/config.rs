@@ -37,6 +37,9 @@ pub struct LlmProfile {
     pub(crate) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
     pub(crate) base_url: Option<String>,
+    /// At most this many explanations a day (UTC); no limit when `None`.
+    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    pub(crate) daily_limit: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -406,6 +409,7 @@ mod tests {
             provider: "anthropic".into(),
             model: Some("claude-haiku-5-5".into()),
             base_url: None,
+            daily_limit: None,
         };
         add_llm_profile(claude.clone(), Some("sk-ant-test")).unwrap();
         // The first LLM profile becomes the default.
@@ -421,6 +425,7 @@ mod tests {
             provider: "ollama".into(),
             model: None,
             base_url: Some("http://10.0.0.5:11434".into()),
+            daily_limit: None,
         };
         add_llm_profile(local.clone(), None).unwrap();
         assert_eq!(get_llm_profile(Some("work")).unwrap(), Some(local));
