@@ -121,7 +121,11 @@ during CI. For a new NSClient++ version, add verified checksums before changing
 `.nscp_version` or using a version override. The initial NSClient++ and git-version
 hashes were taken from their upstream GitHub release asset metadata.
 
-The Rust `stable` channel, hosted runner images, Ubuntu container tag, OS packages,
+The Linux binaries are built in a Rocky Linux 8 container and need glibc 2.28
+or newer (Rocky/RHEL 8, Debian 10, Ubuntu 20.04 and later); the build fails if
+the binary asks for more. They link `libdbus-1.so.3` dynamically.
+
+The Rust `stable` channel, hosted runner images, the Ubuntu and Rocky Linux container tags, OS packages,
 and tools downloaded internally by third-party Actions are not all locked by
 this repository. An Action SHA fixes that Action's source; it does not freeze
 everything the Action downloads. See GitHub's
