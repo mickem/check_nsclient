@@ -56,6 +56,8 @@ jobs:
   build:
     name: Build ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
+    # Empty for Windows, which then runs on the runner itself.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -68,12 +70,42 @@ jobs:
           # tests are skipped.
           - os: windows-latest
             arch: arm64
+          # The Linux binaries are built in a Rocky 8 container rather than on
+          # the runner. A glibc binary runs on the glibc it was linked against
+          # and anything newer, never older: built on the Ubuntu 24.04 runner
+          # it asked for GLIBC_2.39 and could not start on Rocky 9 (2.34),
+          # Ubuntu 22.04 (2.35) or Debian 12 (2.36). Rocky 8 has 2.28, which
+          # is the floor the "Check glibc floor" step holds the result to.
           - os: ubuntu-latest
             arch: x64
+            container: rockylinux/rockylinux:8
+            glibc_floor: '2.28'
           - os: ubuntu-24.04-arm
             arch: arm64
+            container: rockylinux/rockylinux:8
+            glibc_floor: '2.28'
 
     steps:
+      - name: Install build dependencies (Linux container)
+        if: startsWith(matrix.os, 'ubuntu-')
+        shell: bash
+        run: |
+          # Retry helper: mirrors flake on hosted runners. 3 attempts, 5s/10s backoff.
+          retry() {
+            local n=0
+            until "$@"; do
+              n=$((n+1))
+              if [ $n -ge 3 ]; then echo "::error::Failed after $n attempts: $*" >&2; return 1; fi
+              echo "::warning::Attempt $n failed; retrying in $((n*5))s..." >&2
+              sleep $((n*5))
+            done
+          }
+          # Before checkout, so that it finds git and the cache finds tar and
+          # zstd. dbus-devel and pkg-config are what the keyring crate links
+          # against; cmake and perl are for aws-lc-sys should it build from
+          # source; binutils is objdump, for the glibc check below.
+          retry dnf install -y gcc gcc-c++ make cmake perl binutils diffutils git tar zstd dbus-devel pkgconf-pkg-config
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Calculate Target
@@ -94,24 +126,8 @@ jobs:
             ubuntu-*)
               echo "os_name=linux" >> $GITHUB_OUTPUT
               echo "file_ext=" >> $GITHUB_OUTPUT
-              # Retry helper: apt mirrors flake on hosted runners. 3 attempts, 5s/10s backoff.
-              retry() {
-                local n=0
-                until "$@"; do
-                  n=$((n+1))
-                  if [ $n -ge 3 ]; then echo "::error::Failed after $n attempts: $*" >&2; return 1; fi
-                  echo "::warning::Attempt $n failed; retrying in $((n*5))s..." >&2
-                  sleep $((n*5))
-                done
-              }
-              retry sudo apt-get update
-              retry sudo apt-get install -y libdbus-1-dev pkg-config
               case "${{ matrix.arch }}" in
                 x64)   echo "triple=x86_64-unknown-linux-gnu"  >> $GITHUB_OUTPUT ;;
-                x86)
-                  echo "triple=i686-unknown-linux-gnu" >> $GITHUB_OUTPUT
-                  retry sudo apt-get install -y gcc-multilib
-                  ;;
                 arm64) echo "triple=aarch64-unknown-linux-gnu" >> $GITHUB_OUTPUT ;;
                 *) echo "Unknown linux arch '${{ matrix.arch }}'" ; exit 1 ;;
               esac
@@ -139,7 +155,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-v2-${{ hashFiles('Cargo.lock') }}
+          # v3: the Linux caches saved before the build moved into the Rocky 8
+          # container hold objects compiled against the runner's glibc.
+          key: ${{ runner.os }}-${{ matrix.arch }}-cargo-v3-${{ hashFiles('Cargo.lock') }}
 
       - name: Set Version
         shell: bash
@@ -152,6 +170,29 @@ jobs:
 
       - name: Build
         run: cargo build --locked --release --target ${{ steps.target.outputs.triple }}
+
+      - name: Check glibc floor
+        if: startsWith(matrix.os, 'ubuntu-')
+        shell: bash
+        env:
+          FLOOR: ${{ matrix.glibc_floor }}
+          BINARY: target/${{ steps.target.outputs.triple }}/release/check_nsclient
+        run: |
+          # The newest GLIBC_* symbol version the binary asks for is the oldest
+          # glibc it starts on. Fails the build rather than publish a binary
+          # that quietly needs more than the floor again - a dependency that
+          # links something newer, or a build that left the container.
+          needs=$(objdump -T "$BINARY" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)
+          if [ -z "$needs" ]; then
+            echo "::error::No GLIBC symbol versions found in $BINARY"
+            exit 1
+          fi
+          echo "check_nsclient needs glibc $needs (floor $FLOOR)"
+          if [ "$(printf '%s\n%s\n' "$needs" "$FLOOR" | sort -V | tail -n 1)" != "$FLOOR" ]; then
+            echo "::error::check_nsclient needs glibc $needs, newer than the $FLOOR floor"
+            objdump -T "$BINARY" | grep "GLIBC_$needs" || true
+            exit 1
+          fi
 
       - name: Test
         # Skip running tests when cross-compiling to a target that cannot run on the host
