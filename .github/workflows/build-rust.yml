@@ -98,6 +98,10 @@ jobs:
               if [ $n -ge 3 ]; then echo "::error::Failed after $n attempts: $*" >&2; return 1; fi
               echo "::warning::Attempt $n failed; retrying in $((n*5))s..." >&2
               sleep $((n*5))
+              # Drop the cached repo metadata, or the retry resolves against
+              # the same snapshot that just failed instead of asking a mirror
+              # again.
+              dnf clean all || true
             done
           }
           # Before checkout, so that it finds git and the cache finds tar and
