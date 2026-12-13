@@ -1683,6 +1683,7 @@ Even the boring ones."
             model: "llama3.1".into(),
             base_url: Some(server.uri()),
             api_key: None,
+            daily_limit: None,
         }
     }
 
@@ -1958,6 +1959,7 @@ Even the boring ones."
             // Nothing listens here: a call would fail the test with a transport error.
             base_url: Some("http://127.0.0.1:9".into()),
             api_key: None,
+            daily_limit: None,
         };
         let (output, out) = rendering(OutputFormat::Text);
         let code = execute_nagios(
