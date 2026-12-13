@@ -349,6 +349,49 @@ pub enum Commands {
     },
     /// Communicate with an NSClient++ fleet server
     Fleet(FleetCommandOptions),
+    /// Manage the language models that explain failed checks (`checks execute-nagios --llm`)
+    Llm {
+        #[command(subcommand)]
+        command: LlmCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum LlmCommands {
+    /// Store a language model to explain failed checks with
+    ///
+    /// The first one stored becomes the default; pick another with `--llm ID` on
+    /// `checks execute-with-context`. The API key is prompted for unless --api-key is given,
+    /// and kept in the system keyring. Examples:
+    ///
+    ///   check_nsclient llm login claude --provider anthropic
+    ///   check_nsclient llm login chatgpt --provider openai --model gpt-4o-mini
+    ///   check_nsclient llm login local --provider ollama --model llama3.1 --url http://10.0.0.5:11434
+    Login {
+        /// Profile ID to store the model under
+        #[arg(default_value = "default")]
+        id: String,
+        /// anthropic (Claude), openai (ChatGPT, or anything that speaks its API) or ollama
+        #[arg(long)]
+        provider: String,
+        /// The model; the provider's default when omitted (claude-haiku-5-5, gpt-4o-mini, llama3.1)
+        #[arg(long)]
+        model: Option<String>,
+        /// The provider's base URL, for an OpenAI-compatible gateway or an Ollama on another host
+        #[arg(long)]
+        url: Option<String>,
+        /// API key. Prompted for when omitted (except for ollama), so it stays out of shell history
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Remove a stored language model and its API key
+    Logout {
+        /// Profile ID to remove
+        #[arg(default_value = "default")]
+        id: String,
+    },
+    /// List the stored language models
+    List {},
 }
 
 #[derive(Args)]
@@ -500,8 +543,14 @@ pub enum ChecksCommand {
         long: bool,
     },
     /// Execute a query (show output)
+    ///
+    /// With --context-file or --llm, a check that does not come back OK is
+    /// also looked up in the agent's failed-check log (see `checks
+    /// execute-with-context`). Options go before the check name.
     #[command(trailing_var_arg = true, after_help = connect_help!("execute check_cpu \"warning=load > 80\""))]
     Execute {
+        #[command(flatten)]
+        failure: FailureArgs,
         /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Arguments to pass to the query (use KEY=VALUE, --KEY=VALUE or bare KEY for boolean flags)
@@ -509,44 +558,84 @@ pub enum ChecksCommand {
         args: Vec<(String, String)>,
     },
     /// Execute a query (Nagios compatible output)
+    ///
+    /// The exit code is the check's (0-3). With --context-file or --llm, a
+    /// check that does not come back OK is also looked up in the agent's
+    /// failed-check log (see `checks execute-with-context`); the exit code
+    /// stays the check's either way. Options go before the check name:
+    ///
+    ///   check_nsclient nsclient -p web01 checks execute-nagios --context-file /tmp/ctx.json check_cpu
+    ///
+    ///   check_nsclient nsclient -p web01 checks execute-nagios --llm check_cpu
+    ///
+    ///   check_nsclient nsclient -p web01 checks execute-nagios --llm=local check_cpu
     #[command(trailing_var_arg = true, after_help = connect_help!("execute-nagios check_cpu \"warning=load > 80\""))]
     ExecuteNagios {
+        #[command(flatten)]
+        failure: FailureArgs,
         /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
         args: Vec<(String, String)>,
     },
-    /// Execute a query (Nagios compatible exit code) and, if it fails, fetch the
+    /// Execute a query (Nagios compatible exit code) and, if it fails, print the
     /// metrics and diagnostics the agent recorded with the failure
     ///
-    /// Without --context-file the check is printed as execute-nagios prints it,
-    /// followed by the failure, the metrics and the diagnostics at the time as
-    /// tables; --json or --yaml print the check and its context as one document
-    /// instead. With --context-file the check is printed as execute-nagios
-    /// prints it and that document is written to the file, only when the check
-    /// failed. Either way the exit code is the check's.
+    /// The check is printed as execute-nagios prints it, followed by the
+    /// failure, the metrics and the diagnostics at the time as tables; --json
+    /// or --yaml print the check and its context as one document instead. The
+    /// exit code is the check's.
+    ///
+    /// To keep the context in a file instead, use `execute-nagios
+    /// --context-file FILE`; to have a language model explain the failure, use
+    /// `execute-nagios --llm`.
     ///
     /// Needs `failures.list` on the agent, and `capture metrics` / `capture
     /// diagnostics` under [/settings/core/failed checks] for the context to hold
-    /// anything. Options go before the check name:
-    ///
-    ///   check_nsclient nsclient -p web01 checks execute-with-context --context-file /tmp/ctx.json check_cpu
+    /// anything.
     #[command(
         trailing_var_arg = true,
-        after_help = connect_help!("execute-with-context --context-file /tmp/ctx.json check_cpu")
+        after_help = connect_help!("execute-with-context check_cpu")
     )]
     ExecuteWithContext {
-        /// Write the check and its failure context (JSON) to this file when the
-        /// check fails, and print the check in Nagios format
-        #[arg(long, value_name = "FILE")]
-        context_file: Option<String>,
         /// The check to run: a command such as check_cpu, or an alias
         id: String,
         /// Additional query options (use KEY=VALUE or --KEY=VALUE, values keep order specified)
         #[arg(value_name = "KEY=VALUE", value_parser = parse_kv_option, allow_hyphen_values = true)]
         args: Vec<(String, String)>,
     },
+}
+
+/// What `execute` and `execute-nagios` do with a check that does not come back OK.
+#[derive(Args, Clone, Debug, Default, PartialEq)]
+pub struct FailureArgs {
+    /// When the check fails, write it with the failure context the agent recorded
+    /// (JSON) to this file
+    #[arg(long, alias = "context", value_name = "FILE")]
+    pub context_file: Option<String>,
+    /// When the check fails, have a language model explain it, below the check's
+    /// own output. Bare --llm uses the default LLM profile, --llm=ID another one
+    /// (see `check_nsclient llm login`); LLM_PROVIDER, LLM_MODEL, LLM_BASE_URL and
+    /// LLM_API_KEY override it field by field
+    #[arg(
+        long,
+        value_name = "ID",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ""
+    )]
+    pub llm: Option<String>,
+}
+
+impl FailureArgs {
+    /// The LLM profile `--llm` names: `None` inside for the default one, `None` outside
+    /// when no explanation was asked for.
+    pub fn llm_profile(&self) -> Option<Option<&str>> {
+        self.llm
+            .as_deref()
+            .map(|id| Some(id).filter(|id| !id.is_empty()))
+    }
 }
 
 #[derive(Subcommand)]
@@ -943,10 +1032,10 @@ mod tests {
         match &cli.command {
             Commands::NSClient(opts) => match &opts.command {
                 NSClientCommands::Checks {
-                    command: ChecksCommand::Execute { id, args },
+                    command: ChecksCommand::Execute { id, args, .. },
                 } => (id, args),
                 NSClientCommands::Checks {
-                    command: ChecksCommand::ExecuteNagios { id, args },
+                    command: ChecksCommand::ExecuteNagios { id, args, .. },
                 } => (id, args),
                 _ => panic!("not a query execute command"),
             },
@@ -993,48 +1082,87 @@ mod tests {
         assert_eq!(args, &[("critical".to_string(), "used>90%".to_string())]);
     }
 
+    fn failure_args(cli: &Cli) -> FailureArgs {
+        match &cli.command {
+            Commands::NSClient(NSClientCommandOptions {
+                command:
+                    NSClientCommands::Checks {
+                        command:
+                            ChecksCommand::Execute { failure, .. }
+                            | ChecksCommand::ExecuteNagios { failure, .. },
+                    },
+                ..
+            }) => failure.clone(),
+            _ => panic!("not execute or execute-nagios"),
+        }
+    }
+
     #[test]
-    fn execute_with_context_takes_options_before_the_check() {
+    fn execute_takes_a_context_file_and_a_model_before_the_check() {
+        for command in ["execute", "execute-nagios"] {
+            let cli = parse(&[
+                "nsclient",
+                "checks",
+                command,
+                "--context-file",
+                "ctx.json",
+                "--llm=claude",
+                "check_cpu",
+                "--warning=load>80",
+            ]);
+            let failure = failure_args(&cli);
+            assert_eq!(failure.context_file.as_deref(), Some("ctx.json"));
+            assert_eq!(failure.llm_profile(), Some(Some("claude")));
+            let (id, args) = query_args(&cli);
+            assert_eq!(id, "check_cpu");
+            assert_eq!(args, &[("warning".to_string(), "load>80".to_string())]);
+        }
+    }
+
+    #[test]
+    fn a_bare_llm_uses_the_default_profile_and_leaves_the_check_name_alone() {
+        let cli = parse(&[
+            "nsclient",
+            "checks",
+            "execute-nagios",
+            "--llm",
+            "--context",
+            "ctx.json",
+            "check_cpu",
+        ]);
+        let failure = failure_args(&cli);
+        assert_eq!(failure.llm_profile(), Some(None));
+        assert_eq!(failure.context_file.as_deref(), Some("ctx.json"));
+
+        let cli = parse(&["nsclient", "checks", "execute-nagios", "--llm", "check_cpu"]);
+        assert_eq!(failure_args(&cli).llm_profile(), Some(None));
+        assert_eq!(query_args(&cli).0, "check_cpu");
+
+        let cli = parse(&["nsclient", "checks", "execute", "check_cpu"]);
+        assert_eq!(failure_args(&cli), FailureArgs::default());
+    }
+
+    #[test]
+    fn execute_with_context_takes_the_check_and_its_arguments() {
         let cli = parse(&[
             "nsclient",
             "checks",
             "execute-with-context",
-            "--context-file",
-            "ctx.json",
             "check_cpu",
             "--warning=load>80",
         ]);
-        let Commands::NSClient(opts) = cli.command else {
-            panic!("not an nsclient command");
-        };
-        let NSClientCommands::Checks {
+        let Commands::NSClient(NSClientCommandOptions {
             command:
-                ChecksCommand::ExecuteWithContext {
-                    context_file,
-                    id,
-                    args,
+                NSClientCommands::Checks {
+                    command: ChecksCommand::ExecuteWithContext { id, args },
                 },
-        } = opts.command
+            ..
+        }) = cli.command
         else {
             panic!("not execute-with-context");
         };
-        assert_eq!(context_file.as_deref(), Some("ctx.json"));
         assert_eq!(id, "check_cpu");
         assert_eq!(args, vec![("warning".to_string(), "load>80".to_string())]);
-
-        let cli = parse(&["nsclient", "checks", "execute-with-context", "check_cpu"]);
-        assert!(matches!(
-            cli.command,
-            Commands::NSClient(NSClientCommandOptions {
-                command: NSClientCommands::Checks {
-                    command: ChecksCommand::ExecuteWithContext {
-                        context_file: None,
-                        ..
-                    }
-                },
-                ..
-            })
-        ));
     }
 
     #[test]

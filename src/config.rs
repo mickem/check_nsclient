@@ -26,6 +26,19 @@ pub struct FleetProfile {
     pub(crate) insecure: bool,
 }
 
+/// A language model to explain failed checks with (`llm login`). The API key, when the
+/// provider needs one, lives in the keyring under its own name.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LlmProfile {
+    pub(crate) id: String,
+    /// `anthropic`, `openai` or `ollama`.
+    pub(crate) provider: String,
+    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    pub(crate) base_url: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct NSClientConfig {
     #[serde(skip_serializing_if = "Vec::is_empty", default = "Vec::default")]
@@ -37,6 +50,10 @@ struct NSClientConfig {
     fleet_profiles: Vec<FleetProfile>,
     #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
     default_fleet_profile: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default = "Vec::default")]
+    llm_profiles: Vec<LlmProfile>,
+    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    default_llm_profile: Option<String>,
 }
 
 /// The keyring name a fleet profile's API key is stored under. Prefixed so a fleet profile
@@ -95,6 +112,76 @@ pub fn remove_fleet_profile(id: &str) -> anyhow::Result<()> {
     }
     confy::store(SERVICE_NAME, None, cfg)?;
     tokens::clear_token(&fleet_key_id(id))
+}
+
+/// The keyring name an LLM profile's API key is stored under.
+fn llm_key_id(id: &str) -> String {
+    format!("llm-{id}")
+}
+
+/// Store an LLM profile, replacing one with the same id. The first becomes the default.
+/// Without an API key any key stored for the id before is removed, so a profile switched
+/// to a local model does not keep sending the old provider's key.
+pub fn add_llm_profile(profile: LlmProfile, api_key: Option<&str>) -> anyhow::Result<()> {
+    let mut cfg: NSClientConfig = load_config()?;
+    let id = profile.id.clone();
+    cfg.llm_profiles.retain(|p| p.id != id);
+    cfg.llm_profiles.push(profile);
+    if cfg.default_llm_profile.is_none() {
+        cfg.default_llm_profile = Some(id.clone());
+    }
+    confy::store(SERVICE_NAME, None, cfg)?;
+    match api_key {
+        Some(key) => tokens::store_token(KeyType::Token, &llm_key_id(&id), key),
+        None => {
+            if tokens::token_exists(KeyType::Token, &llm_key_id(&id)) {
+                tokens::clear_token(&llm_key_id(&id))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The LLM profile `id`, or the default one when no id is given.
+pub fn get_llm_profile(id: Option<&str>) -> anyhow::Result<Option<LlmProfile>> {
+    let cfg: NSClientConfig = load_config()?;
+    let Some(id) = id.map(str::to_string).or(cfg.default_llm_profile) else {
+        return Ok(None);
+    };
+    Ok(cfg.llm_profiles.into_iter().find(|p| p.id == id))
+}
+
+/// Every LLM profile, and which one is the default.
+pub fn list_llm_profiles() -> anyhow::Result<(Vec<LlmProfile>, Option<String>)> {
+    let cfg: NSClientConfig = load_config()?;
+    Ok((cfg.llm_profiles, cfg.default_llm_profile))
+}
+
+/// The API key stored with an LLM profile, `None` when it has none (a local model).
+pub fn get_llm_api_key(id: &str) -> anyhow::Result<Option<String>> {
+    if !tokens::token_exists(KeyType::Token, &llm_key_id(id)) {
+        return Ok(None);
+    }
+    match tokens::load_token(KeyType::Token, &llm_key_id(id)) {
+        Ok(token) => Ok(Some(token)),
+        Err(e) => anyhow::bail!("Failed to load API key for LLM profile '{}': {:#}", id, e),
+    }
+}
+
+pub fn remove_llm_profile(id: &str) -> anyhow::Result<()> {
+    let mut cfg: NSClientConfig = load_config()?;
+    let Some(pos) = cfg.llm_profiles.iter().position(|p| p.id == id) else {
+        anyhow::bail!("LLM profile with id '{}' does not exist", id);
+    };
+    cfg.llm_profiles.remove(pos);
+    if cfg.default_llm_profile.as_deref() == Some(id) {
+        cfg.default_llm_profile = cfg.llm_profiles.first().map(|p| p.id.clone());
+    }
+    confy::store(SERVICE_NAME, None, cfg)?;
+    if tokens::token_exists(KeyType::Token, &llm_key_id(id)) {
+        tokens::clear_token(&llm_key_id(id))?;
+    }
+    Ok(())
 }
 
 fn load_config() -> anyhow::Result<NSClientConfig> {
@@ -306,6 +393,43 @@ mod tests {
         assert!(get_fleet_api_key("prod").is_err());
         assert_eq!(get_api_key("prod").unwrap(), "agent-key");
         assert!(get_nsclient_profile("prod").unwrap().is_some());
+        drop(tmp);
+    }
+
+    #[test]
+    #[serial_test::serial(config)]
+    fn test_llm_profiles_keep_their_key_apart_and_drop_it_when_switched_to_a_local_model() {
+        let tmp = mock_test_config();
+        add_fleet_profile("work", "https://fleet.example", false, "nsk_fleet", None).unwrap();
+        let claude = LlmProfile {
+            id: "work".into(),
+            provider: "anthropic".into(),
+            model: Some("claude-haiku-5-5".into()),
+            base_url: None,
+        };
+        add_llm_profile(claude.clone(), Some("sk-ant-test")).unwrap();
+        // The first LLM profile becomes the default.
+        assert_eq!(get_llm_profile(None).unwrap(), Some(claude));
+        assert_eq!(
+            get_llm_api_key("work").unwrap().as_deref(),
+            Some("sk-ant-test")
+        );
+        assert_eq!(get_fleet_api_key("work").unwrap(), "nsk_fleet");
+
+        let local = LlmProfile {
+            id: "work".into(),
+            provider: "ollama".into(),
+            model: None,
+            base_url: Some("http://10.0.0.5:11434".into()),
+        };
+        add_llm_profile(local.clone(), None).unwrap();
+        assert_eq!(get_llm_profile(Some("work")).unwrap(), Some(local));
+        assert_eq!(get_llm_api_key("work").unwrap(), None);
+
+        remove_llm_profile("work").unwrap();
+        assert!(get_llm_profile(None).unwrap().is_none());
+        assert!(remove_llm_profile("work").is_err());
+        assert_eq!(get_fleet_api_key("work").unwrap(), "nsk_fleet");
         drop(tmp);
     }
 

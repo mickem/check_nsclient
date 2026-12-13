@@ -8,7 +8,7 @@ mod failures_commands;
 mod generic_commands;
 mod login_helper;
 mod logs_commands;
-mod messages;
+pub(crate) mod messages;
 mod metadata_commands;
 mod metrics_commands;
 mod module_commands;
@@ -139,7 +139,11 @@ pub async fn route_ns_client(
             route_module_commands(output, build_client_from_profile(args)?, command).await?
         }
         NSClientCommands::Checks { command } => {
-            return route_query_commands(output, build_client_from_profile(args)?, command).await;
+            let profile = resolve_profile(args.profile.as_deref())?;
+            let client = build_client_for_profile(&profile, &ConnectionOptions::from_args(args))?;
+            // How a model is told which host it is reading about.
+            let host = format!("{} ({})", profile.id, profile.url);
+            return route_query_commands(output, client, command, &host).await;
         }
         NSClientCommands::Aliases { command } => {
             route_alias_commands(output, build_client_from_profile(args)?, command).await?

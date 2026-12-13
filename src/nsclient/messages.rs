@@ -777,7 +777,7 @@ fn result_to_string(result: i32) -> String {
     }
 }
 
-fn perf_to_simple_string(perf: &PerfData) -> String {
+pub(crate) fn perf_to_simple_string(perf: &PerfData) -> String {
     let mut parts = Vec::new();
 
     if let Some(value) = perf.value {
